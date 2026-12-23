@@ -16,6 +16,29 @@ pub struct Commit {
     pub time: String,
     pub subject: String,
     pub refs: String,
+    pub parents: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ConflictContent {
+    #[allow(dead_code)]
+    pub base: Option<String>,
+    pub ours: Option<String>,
+    pub theirs: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ResolveChoice {
+    Ours,
+    Theirs,
+    Both,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ResetMode {
+    Soft,
+    Mixed,
+    Hard,
 }
 
 pub struct Git {
@@ -40,18 +63,31 @@ impl Git {
         })
     }
 
-    fn cmd(&self, args: &[&str]) -> Result<String, String> {
+    fn cmd_raw(&self, args: &[&str]) -> Result<(bool, String, String), String> {
         let out = Command::new("git")
             .arg("-C")
             .arg(&self.root)
             .args(["-c", "core.quotepath=false"])
             .args(args)
+            // 避免 cherry-pick/revert --continue 拉起编辑器阻塞子进程
+            .env("GIT_EDITOR", "true")
+            .env("GIT_SEQUENCE_EDITOR", "true")
             .output()
             .map_err(|e| format!("无法执行 git: {e}"))?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        Ok((
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        ))
+    }
+
+    fn cmd(&self, args: &[&str]) -> Result<String, String> {
+        let (ok, stdout, stderr) = self.cmd_raw(args)?;
+        if !ok {
+            let msg = stderr.trim();
+            return Err(if msg.is_empty() { "git 命令失败".to_string() } else { msg.to_string() });
         }
-        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+        Ok(stdout)
     }
 
     pub fn status(&self) -> Result<Vec<StatusEntry>, String> {
@@ -120,7 +156,7 @@ impl Git {
         let raw = self.cmd(&[
             "log",
             &n,
-            "--format=%H\x1f%h\x1f%an\x1f%ar\x1f%s\x1f%D\x1e",
+            "--format=%H\x1f%h\x1f%an\x1f%ar\x1f%s\x1f%D\x1f%P\x1e",
         ])?;
         let mut commits = Vec::new();
         for rec in raw.split('\x1e') {
@@ -129,7 +165,7 @@ impl Git {
                 continue;
             }
             let f: Vec<&str> = rec.split('\x1f').collect();
-            if f.len() >= 6 {
+            if f.len() >= 7 {
                 commits.push(Commit {
                     hash: f[0].to_string(),
                     short: f[1].to_string(),
@@ -137,6 +173,7 @@ impl Git {
                     time: f[3].to_string(),
                     subject: f[4].to_string(),
                     refs: f[5].to_string(),
+                    parents: f[6].split_whitespace().map(|s| s.to_string()).collect(),
                 });
             }
         }
@@ -156,6 +193,16 @@ impl Git {
             .trim()
             .to_string();
         Ok((list, current))
+    }
+
+    /// 远程分支（形如 origin/main；跳过 origin/HEAD 这类符号引用）
+    pub fn remote_branches(&self) -> Result<Vec<String>, String> {
+        let raw = self.cmd(&["branch", "-r", "--format=%(refname:short)"])?;
+        Ok(raw
+            .lines()
+            .filter(|l| !l.is_empty() && !l.ends_with("/HEAD"))
+            .map(|s| s.to_string())
+            .collect())
     }
 
     /// 查看单文件 diff：staged=true 看暂存区 vs HEAD，否则看工作区 vs 暂存区
@@ -260,6 +307,73 @@ impl Git {
         ])
     }
 
+    /// 列出仓库中的跟踪文件（已提交 + 暂存区），用于文件树
+    pub fn ls_files(&self) -> Result<Vec<String>, String> {
+        let raw = self.cmd(&["ls-files", "-z", "--cached", "--full-name"])?;
+        let mut files: Vec<String> = raw
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(|p| p.to_string())
+            .collect();
+        files.sort();
+        files.dedup();
+        Ok(files)
+    }
+
+    /// 从指定基准分支创建新分支（不切换）
+    pub fn create_branch_at(&self, name: &str, base: &str) -> Result<(), String> {
+        self.cmd(&["branch", name, base]).map(|_| ())
+    }
+
+    /// 工作树与某分支末端之间的差异
+    pub fn diff_with_worktree(&self, branch: &str) -> Result<String, String> {
+        self.cmd(&["diff", "--no-color", "--no-ext-diff", branch])
+    }
+
+    /// 在指定路径检出某分支的附加工作树
+    pub fn worktree_add(&self, path: &str, branch: &str) -> Result<String, String> {
+        self.cmd(&["worktree", "add", path, branch])
+    }
+
+    pub fn rename_branch(&self, old: &str, new: &str) -> Result<(), String> {
+        self.cmd(&["branch", "-m", old, new]).map(|_| ())
+    }
+
+    /// 默认远程名（git remote 的第一项）
+    pub fn default_remote(&self) -> Option<String> {
+        self.cmd(&["remote"])
+            .ok()
+            .and_then(|out| out.lines().next().map(|s| s.to_string()))
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn has_upstream(&self, branch: &str) -> bool {
+        let spec = format!("{branch}@{{upstream}}");
+        self.cmd(&["rev-parse", "--abbrev-ref", &spec])
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    }
+
+    /// 推送分支：已跟踪则直接 push，否则 push -u <remote> <branch>
+    pub fn push_branch(&self, branch: &str) -> Result<String, String> {
+        if self.has_upstream(branch) {
+            self.cmd(&["push"])
+        } else {
+            let remote = self.default_remote().ok_or("没有配置远程仓库")?;
+            self.cmd(&["push", "-u", &remote, branch])
+        }
+    }
+
+    /// 更新分支：当前分支执行 pull；非当前分支执行 fetch（合并需先切换）
+    pub fn update_branch(&self, _branch: &str, is_current: bool) -> Result<String, String> {
+        if is_current {
+            self.cmd(&["pull", "--no-edit"])
+        } else {
+            let remote = self.default_remote().ok_or("没有配置远程仓库")?;
+            self.cmd(&["fetch", &remote])
+        }
+    }
+
     pub fn create_branch(&self, name: &str, checkout: bool) -> Result<(), String> {
         if checkout {
             self.cmd(&["checkout", "-b", name]).map(|_| ())
@@ -277,11 +391,122 @@ impl Git {
         self.cmd(&["merge", "--no-edit", branch])
     }
 
-    /// 是否存在冲突的文件
-    pub fn has_conflicts(&self) -> bool {
+    /// 冲突文件列表
+    pub fn conflicts(&self) -> Vec<String> {
         self.status()
-            .map(|s| s.iter().any(|e| e.index == 'U' || e.worktree == 'U'))
-            .unwrap_or(false)
+            .map(|s| {
+                s.into_iter()
+                    .filter(|e| e.index == 'U' || e.worktree == 'U')
+                    .map(|e| e.path)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// 是否处于合并/拣选/回滚进行中（MERGE_HEAD / CHERRY_PICK_HEAD / REVERT_HEAD 存在）
+    pub fn op_in_progress(&self) -> Option<String> {
+        for (file, name) in [
+            ("MERGE_HEAD", "合并"),
+            ("CHERRY_PICK_HEAD", "Cherry-pick"),
+            ("REVERT_HEAD", "Revert"),
+            ("REBASE_HEAD", "Rebase"),
+        ] {
+            let p = self.root.join(".git").join(file);
+            if p.exists() {
+                return Some(name.to_string());
+            }
+        }
+        None
+    }
+
+    /// 读取冲突文件的三方内容（base/ours/theirs）
+    pub fn conflict_content(&self, path: &str) -> Result<ConflictContent, String> {
+        let read_stage = |stage: u8| -> Option<String> {
+            let spec = format!(":{stage}:{path}");
+            let (ok, out, _) = self.cmd_raw(&["show", &spec]).ok()?;
+            if ok { Some(out) } else { None }
+        };
+        Ok(ConflictContent {
+            base: read_stage(1),
+            ours: read_stage(2),
+            theirs: read_stage(3),
+        })
+    }
+
+    /// 用某一方（或两边拼接）解决冲突并写入文件 + git add
+    pub fn resolve_conflict(&self, path: &str, choice: ResolveChoice) -> Result<(), String> {
+        match choice {
+            ResolveChoice::Ours => {
+                self.cmd(&["checkout", "--ours", "--", path]).map(|_| ())?;
+            }
+            ResolveChoice::Theirs => {
+                self.cmd(&["checkout", "--theirs", "--", path]).map(|_| ())?;
+            }
+            ResolveChoice::Both => {
+                let content = self.conflict_content(path)?;
+                let mut merged = String::new();
+                if let Some(o) = &content.ours {
+                    merged.push_str(o);
+                    if !o.ends_with('\n') {
+                        merged.push('\n');
+                    }
+                }
+                if let Some(t) = &content.theirs {
+                    merged.push_str(t);
+                }
+                let full = self.root.join(path);
+                std::fs::create_dir_all(full.parent().unwrap_or(&self.root))
+                    .map_err(|e| format!("创建目录失败: {e}"))?;
+                std::fs::write(&full, merged).map_err(|e| format!("写入文件失败: {e}"))?;
+                self.cmd(&["add", "--", path]).map(|_| ())?;
+            }
+        }
+        self.cmd(&["add", "--", path]).map(|_| ())
+    }
+
+    /// 中止进行中的合并/拣选/回滚
+    pub fn abort_op(&self) -> Result<(), String> {
+        if let Some(op) = self.op_in_progress() {
+            match op.as_str() {
+                "合并" => self.cmd(&["merge", "--abort"]).map(|_| ()),
+                "Cherry-pick" => self.cmd(&["cherry-pick", "--abort"]).map(|_| ()),
+                "Revert" => self.cmd(&["revert", "--abort"]).map(|_| ()),
+                _ => Err(format!("暂不支持中止 {op}")),
+            }
+        } else {
+            Err("当前没有进行中的操作".into())
+        }
+    }
+
+    /// 冲突全部解决后继续（提交）
+    pub fn continue_op(&self) -> Result<(), String> {
+        if let Some(op) = self.op_in_progress() {
+            match op.as_str() {
+                "合并" => self.cmd(&["commit", "--no-edit"]).map(|_| ()),
+                "Cherry-pick" => self.cmd(&["cherry-pick", "--continue"]).map(|_| ()),
+                "Revert" => self.cmd(&["revert", "--continue"]).map(|_| ()),
+                _ => Err(format!("暂不支持继续 {op}")),
+            }
+        } else {
+            Err("当前没有进行中的操作".into())
+        }
+    }
+
+    pub fn cherry_pick(&self, hash: &str) -> Result<(), String> {
+        self.cmd(&["cherry-pick", hash]).map(|_| ())
+    }
+
+    pub fn revert(&self, hash: &str) -> Result<(), String> {
+        self.cmd(&["revert", "--no-edit", hash]).map(|_| ())
+    }
+
+    pub fn reset(&self, hash: &str, mode: ResetMode) -> Result<(), String> {
+        let flag = match mode {
+            ResetMode::Soft => "--soft",
+            ResetMode::Mixed => "--mixed",
+            ResetMode::Hard => "--hard",
+        };
+        self.cmd(&["reset", flag, hash]).map(|_| ())
     }
 }
 
@@ -445,6 +670,171 @@ mod tests {
 
         git.delete_branch("feature", false).unwrap();
         assert!(!git.branches().unwrap().0.iter().any(|b| b == "feature"));
-        assert!(!git.has_conflicts());
+        assert!(git.conflicts().is_empty());
+    }
+
+    #[test]
+    fn conflict_detection_resolution_and_abort() {
+        let dir = scratch_repo("conflict");
+        let git = Git::open(&dir).unwrap();
+        // 分支 feature 修改 keep.txt 第 1 行
+        git.create_branch("feature", true).unwrap();
+        std::fs::write(dir.join("keep.txt"), "FEATURE\n").unwrap();
+        git.commit("feature edit", &["keep.txt".into()]).unwrap();
+        // master 上同样修改
+        git.checkout("master").unwrap();
+        std::fs::write(dir.join("keep.txt"), "MASTER\n").unwrap();
+        git.commit("master edit", &["keep.txt".into()]).unwrap();
+
+        // 合并应失败并留下冲突
+        assert!(git.merge("feature").is_err());
+        let conflicts = git.conflicts();
+        assert_eq!(conflicts, vec!["keep.txt".to_string()]);
+        assert!(!git.conflicts().is_empty());
+        assert!(git.op_in_progress().is_some());
+
+        let content = git.conflict_content("keep.txt").unwrap();
+        assert_eq!(content.ours.as_deref(), Some("MASTER\n"));
+        assert_eq!(content.theirs.as_deref(), Some("FEATURE\n"));
+        assert_eq!(content.base.as_deref(), Some("hello\n"));
+
+        // 采用 theirs 解决
+        git.resolve_conflict("keep.txt", ResolveChoice::Theirs).unwrap();
+        assert!(git.conflicts().is_empty());
+        assert_eq!(std::fs::read_to_string(dir.join("keep.txt")).unwrap(), "FEATURE\n");
+        git.continue_op().unwrap();
+        assert!(git.op_in_progress().is_none());
+        assert!(git.log(10).unwrap()[0].subject.contains("Merge"));
+    }
+
+    #[test]
+    fn conflict_both_and_abort() {
+        let dir = scratch_repo("conflict2");
+        let git = Git::open(&dir).unwrap();
+        git.create_branch("feature", true).unwrap();
+        std::fs::write(dir.join("keep.txt"), "FEATURE\n").unwrap();
+        git.commit("feature edit", &["keep.txt".into()]).unwrap();
+        git.checkout("master").unwrap();
+        std::fs::write(dir.join("keep.txt"), "MASTER\n").unwrap();
+        git.commit("master edit", &["keep.txt".into()]).unwrap();
+        assert!(git.merge("feature").is_err());
+        git.resolve_conflict("keep.txt", ResolveChoice::Both).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("keep.txt")).unwrap(),
+            "MASTER\nFEATURE\n"
+        );
+        assert!(git.conflicts().is_empty());
+        // 中止
+        git.abort_op().unwrap();
+        assert!(git.op_in_progress().is_none());
+        assert_eq!(std::fs::read_to_string(dir.join("keep.txt")).unwrap(), "MASTER\n");
+    }
+
+    #[test]
+    fn cherry_pick_revert_reset() {
+        let dir = scratch_repo("pick");
+        let git = Git::open(&dir).unwrap();
+        git.create_branch("feature", true).unwrap();
+        std::fs::write(dir.join("f.txt"), "one\n").unwrap();
+        git.commit("add f", &["f.txt".into()]).unwrap();
+        let f_hash = git.log(10).unwrap()[0].hash.clone();
+
+        git.checkout("master").unwrap();
+        assert!(!dir.join("f.txt").exists());
+
+        // cherry-pick
+        git.cherry_pick(&f_hash).unwrap();
+        assert_eq!(git.log(10).unwrap()[0].subject, "add f");
+        assert!(dir.join("f.txt").exists());
+        let picked_hash = git.log(10).unwrap()[0].hash.clone();
+
+        // revert
+        git.revert(&picked_hash).unwrap();
+        assert!(!dir.join("f.txt").exists());
+        assert_eq!(git.log(10).unwrap()[0].subject, "Revert \"add f\"");
+
+        // reset --hard 回到 cherry-pick 后的状态
+        git.reset(&picked_hash, ResetMode::Hard).unwrap();
+        assert!(dir.join("f.txt").exists());
+
+        // reset --soft 回退到根提交，文件仍在暂存区
+        let root_hash = git.log(10).unwrap().last().unwrap().hash.clone();
+        git.reset(&root_hash, ResetMode::Soft).unwrap();
+        assert_eq!(git.log(10).unwrap().len(), 1);
+        assert!(git.status().unwrap().iter().any(|e| e.path == "f.txt"));
+    }
+
+    #[test]
+    fn remote_branches_lists_tracking_refs_without_head() {
+        // 源仓库 + 裸仓库作为 remote，推送一个分支后再列举
+        let src = scratch_repo("remote_src");
+        let bare = std::env::temp_dir().join(format!("git_tool_test_bare_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&bare);
+        let run = |cwd: &Path, args: &[&str]| {
+            let st = Command::new("git").arg("-C").arg(cwd).args(args).status().unwrap();
+            assert!(st.success(), "git {:?} failed", args);
+        };
+        std::fs::create_dir_all(&bare).unwrap();
+        run(&bare, &["init", "-q", "--bare"]);
+        run(&src, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        run(&src, &["push", "-q", "-u", "origin", "HEAD"]);
+        let git = Git::open(&src).unwrap();
+        let remotes = git.remote_branches().unwrap();
+        assert!(remotes.iter().any(|b| b == "origin/master"), "{remotes:?}");
+        assert!(remotes.iter().all(|b| !b.ends_with("/HEAD")), "{remotes:?}");
+    }
+
+    #[test]
+    fn branch_menu_ops() {
+        let dir = scratch_repo("menuops");
+        let git = Git::open(&dir).unwrap();
+
+        // 从 base 新建分支（不切换）
+        git.create_branch_at("topic", "master").unwrap();
+        assert_eq!(git.branches().unwrap().1, "master");
+        assert!(git.branches().unwrap().0.iter().any(|b| b == "topic"));
+
+        // 切到 topic 改文件，再切回 master：与工作树有差异
+        git.checkout("topic").unwrap();
+        std::fs::write(dir.join("keep.txt"), "topic change\n").unwrap();
+        git.commit("topic change", &["keep.txt".into()]).unwrap();
+        git.checkout("master").unwrap();
+        let diff = git.diff_with_worktree("topic").unwrap();
+        assert!(diff.contains("topic change"), "{diff}");
+
+        // 重命名
+        git.rename_branch("topic", "topic2").unwrap();
+        let (bs, _) = git.branches().unwrap();
+        assert!(bs.iter().any(|b| b == "topic2"));
+        assert!(!bs.iter().any(|b| b == "topic"));
+
+        // worktree 需要目录不存在
+        let wt = std::env::temp_dir().join(format!("git_tool_test_wt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&wt);
+        git.worktree_add(wt.to_str().unwrap(), "topic2").unwrap();
+        assert!(wt.join("keep.txt").exists());
+        let _ = std::fs::remove_dir_all(&wt);
+    }
+
+    #[test]
+    fn push_and_update_with_remote() {
+        let src = scratch_repo("push");
+        let bare = std::env::temp_dir().join(format!("git_tool_test_bare2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&bare);
+        std::fs::create_dir_all(&bare).unwrap();
+        let run = |cwd: &Path, args: &[&str]| {
+            let st = Command::new("git").arg("-C").arg(cwd).args(args).status().unwrap();
+            assert!(st.success(), "git {:?} failed", args);
+        };
+        run(&bare, &["init", "-q", "--bare"]);
+        run(&src, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        let git = Git::open(&src).unwrap();
+        assert!(!git.has_upstream("master"));
+        git.push_branch("master").unwrap();
+        assert!(git.has_upstream("master"));
+        // 已推送后再 push 应成功（无改动也 ok）
+        git.push_branch("master").unwrap();
+        // 当前分支 update = pull
+        git.update_branch("master", true).unwrap();
     }
 }
