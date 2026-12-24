@@ -1,4 +1,6 @@
 mod app;
+mod theme;
+mod graph;
 mod git;
 
 fn main() -> eframe::Result {
