@@ -1,0 +1,317 @@
+mod highlight;
+mod layout;
+mod model;
+mod paint;
+
+use crate::git::{Comparison, Git, Version};
+use crate::theme::{Palette, icon, icon_text};
+use crate::{t, tr};
+use eframe::egui::{self, Key, Modifiers, RichText, vec2};
+use highlight::Highlight;
+use layout::{Layout, Mode};
+use model::Document;
+use std::ops::Range;
+use std::sync::{Arc, mpsc};
+
+#[derive(Default)]
+pub struct Viewer {
+    session: Option<Session>,
+    options: Options,
+}
+
+#[derive(Default)]
+struct Options {
+    mode: Mode,
+    fold: bool,
+    ignore_space: bool,
+}
+
+enum Update {
+    Loaded(Arc<Document>),
+    Styled([Highlight; 2]),
+    Failed(String),
+}
+
+struct Session {
+    request: Comparison,
+    rx: mpsc::Receiver<Update>,
+    _lifetime: Arc<()>,
+    doc: Option<Arc<Document>>,
+    syntax: [Highlight; 2],
+    failed: bool,
+    screen: Screen,
+}
+
+impl Session {
+    // 每个请求独占接收端。切换文件后旧任务即使完成也不能写入新视图。
+    fn start(ctx: &egui::Context, git: &Git, request: Comparison, ignore: bool) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let lifetime = Arc::new(());
+        let weak = Arc::downgrade(&lifetime);
+        let ctx = ctx.clone();
+        let git = git.clone();
+        let pair = request.clone();
+        std::thread::spawn(move || {
+            let cancelled = || weak.strong_count() == 0;
+            let snapshots = match pair.read(&git) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = tx.send(Update::Failed(e));
+                    ctx.request_repaint();
+                    return;
+                }
+            };
+            if cancelled() { return; }
+            let doc = Arc::new(Document::build(snapshots, pair.preview(), ignore));
+            if tx.send(Update::Loaded(doc.clone())).is_err() { return; }
+            ctx.request_repaint();
+            if doc.binary { return; }
+            let syntax = std::array::from_fn(|side| {
+                highlight::parse(&pair.paths[side], &doc.files[side], cancelled).unwrap_or_default()
+            });
+            if tx.send(Update::Styled(syntax)).is_ok() { ctx.request_repaint(); }
+        });
+        Self { request, rx, _lifetime: lifetime, doc: None, syntax: Default::default(), failed: false, screen: Screen::default() }
+    }
+
+    fn poll(&mut self, options: &Options) -> Option<String> {
+        while let Ok(update) = self.rx.try_recv() {
+            match update {
+                Update::Loaded(doc) => {
+                    let mode = if self.request.preview() { Mode::Unified } else { options.mode };
+                    self.screen.rebuild(&doc, mode, options.fold);
+                    self.doc = Some(doc);
+                }
+                Update::Styled(syntax) => self.syntax = syntax,
+                Update::Failed(e) => {
+                    self.failed = true;
+                    return Some(e);
+                }
+            }
+        }
+        None
+    }
+}
+
+impl Viewer {
+    pub fn invalidate(&mut self) { self.session = None; }
+
+    /// 返回新产生的错误，只由应用的日志入口记录一次。
+    pub fn show(&mut self, ui: &mut egui::Ui, git: &Git, request: Comparison, pal: &Palette) -> Option<String> {
+        if self.session.as_ref().is_none_or(|s| s.request != request) {
+            self.session = Some(Session::start(ui.ctx(), git, request, self.options.ignore_space));
+        }
+        let session = self.session.as_mut().unwrap();
+        let error = session.poll(&self.options);
+        let Some(doc) = &session.doc else {
+            ui.horizontal(|ui| {
+                if session.failed { ui.weak(t!(DiffUnavailable)); } else { ui.spinner(); ui.weak(t!(DiffLoading)); }
+                ui.add(egui::Label::new(&session.request.paths[1]).truncate());
+            });
+            return error;
+        };
+        let old_ignore = self.options.ignore_space;
+        let screen = &mut session.screen;
+        screen.toolbar(ui, doc, &session.request, &mut self.options, pal);
+        if old_ignore != self.options.ignore_space {
+            self.invalidate();
+            ui.ctx().request_repaint();
+            return None;
+        }
+        versions(ui, &session.request, doc, pal);
+        if doc.binary {
+            ui.weak(t!(DiffBinary));
+        } else if doc.files.iter().all(|f| f.len() == 0) {
+            ui.weak(t!(DiffEmpty));
+        } else if screen.paint(ui, doc, &session.syntax, pal) {
+            self.options.fold = false;
+            screen.rebuild(doc, screen.layout.mode, false);
+            ui.ctx().request_repaint();
+        }
+        None
+    }
+}
+
+fn button(ui: &mut egui::Ui, pal: &Palette, symbol: &str, hint: &str, enabled: bool) -> bool {
+    ui.add_enabled(enabled, egui::Button::new(icon_text(symbol, pal.text)).frame(false))
+        .on_hover_text(hint).clicked()
+}
+
+pub fn file_nav(ui: &mut egui::Ui, pal: &Palette, index: usize, total: usize) -> Option<usize> {
+    let prev = button(ui, pal, icon::CARET_LEFT, t!(DiffPreviousFile), index > 0);
+    ui.label(RichText::new(format!("{} / {total}", index + 1)).monospace().small());
+    let next = button(ui, pal, icon::CARET_RIGHT, t!(DiffNextFile), index + 1 < total);
+    if prev { Some(index - 1) } else if next { Some(index + 1) } else { None }
+}
+
+fn versions(ui: &mut egui::Ui, pair: &Comparison, doc: &Document, pal: &Palette) {
+    let two = !pair.preview();
+    let header = |ui: &mut egui::Ui, side: usize| {
+        let file = &doc.files[side];
+        let version = &pair.versions[side];
+        let label = match version {
+            Version::Missing => t!(NotExist),
+            Version::Index => t!(DiffIndex),
+            Version::Worktree => t!(DiffWorktree),
+            Version::Revision { label, .. } => label.as_str(),
+        };
+        let note = if doc.binary || matches!(version, Version::Missing) { "" }
+            else if file.text.is_empty() { t!(DiffEmpty) }
+            else if !file.text.ends_with('\n') { t!(DiffNoNewline) } else { "" };
+        let path = &pair.paths[side];
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let title = format!("{label}  {name}  {note}");
+        ui.horizontal(|ui| {
+            ui.label(icon_text(crate::theme::file_icon(name), pal.icon_file));
+            // 联排时宽度由画布决定，不能单独增大一列的宽度，否则两栏会错位。
+            ui.add(egui::Label::new(RichText::new(title).small().color(pal.text)).truncate())
+                .on_hover_text(format!("{label} · {path}\n{note}"));
+        });
+    };
+    if !two { header(ui, 1); return; }
+    let width = (ui.available_width() - ui.spacing().item_spacing.x) * 0.5;
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(vec2(width, 0.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.set_max_width(width);
+            header(ui, 0);
+        });
+        ui.allocate_ui_with_layout(vec2(width, 0.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.set_max_width(width);
+            header(ui, 1);
+        });
+    });
+}
+
+#[derive(Default)]
+struct Screen {
+    layout: Layout,
+    current: usize,
+    x: [f32; 2],
+    y: [f32; 2],
+    width: [f32; 2],
+    selection: Option<Selection>,
+    search: Option<Search>,
+}
+
+struct Selection {
+    side: usize,
+    anchor: usize,
+    head: usize,
+}
+
+impl Selection {
+    fn range(&self) -> Range<usize> { self.anchor.min(self.head)..self.anchor.max(self.head) }
+    fn text<'a>(&self, doc: &'a Document) -> &'a str { &doc.files[self.side].text[self.range()] }
+}
+
+#[derive(Default)]
+struct Search {
+    query: String,
+    hits: Vec<(usize, usize)>,
+    index: usize,
+}
+
+impl Screen {
+    fn rebuild(&mut self, doc: &Document, mode: Mode, fold: bool) {
+        self.layout = Layout::build(doc, mode, fold);
+        self.width = [0.0; 2];
+        self.jump(doc, self.current);
+    }
+
+    fn jump(&mut self, doc: &Document, index: usize) {
+        if let Some(&block) = doc.changes.get(index) {
+            self.current = index;
+            self.y = self.layout.target(block).map(|y| (y - 3.0).max(0.0));
+            self.x = [0.0; 2];
+        }
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui, doc: &Document, pair: &Comparison, options: &mut Options, pal: &Palette) {
+        let before = (options.mode, options.fold);
+        let count = doc.changes.len();
+        let mut focus = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F));
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if !pair.preview() {
+                let status = pair.status;
+                ui.label(RichText::new(status).monospace().color(match status {
+                    'A' | '?' => pal.diff_add,
+                    'D' => pal.diff_del,
+                    _ => pal.diff_hunk,
+                }));
+                if button(ui, pal, icon::CARET_UP, t!(DiffPrevious), self.current > 0) { self.jump(doc, self.current - 1); }
+                ui.label(RichText::new(tr!(DiffCount, (self.current + 1).min(count), count)).small())
+                    .on_hover_text(t!(NoTextDiff));
+                if button(ui, pal, icon::CARET_DOWN, t!(DiffNext), self.current + 1 < count) { self.jump(doc, self.current + 1); }
+                if !doc.binary {
+                    ui.menu_button(t!(DiffOptions), |ui| {
+                        ui.selectable_value(&mut options.mode, Mode::Aligned, t!(DiffAligned));
+                        ui.selectable_value(&mut options.mode, Mode::Natural, t!(DiffNatural));
+                        ui.selectable_value(&mut options.mode, Mode::Unified, t!(DiffUnified));
+                        ui.separator();
+                        ui.checkbox(&mut options.fold, t!(DiffFold));
+                        ui.checkbox(&mut options.ignore_space, t!(DiffWhitespace));
+                    });
+                }
+            }
+            if !doc.binary && button(ui, pal, icon::SEARCH, t!(DiffSearch), true) {
+                if self.search.is_some() { self.search = None; } else { focus = true; }
+            }
+            ui.weak(t!(DiffReadOnly));
+        });
+        if before != (options.mode, options.fold) { self.rebuild(doc, options.mode, options.fold); }
+        if focus && !doc.binary { self.search.get_or_insert_with(Search::default); }
+        if self.search.is_some() { self.find(ui, doc, options, pal, focus); }
+    }
+
+    fn find(&mut self, ui: &mut egui::Ui, doc: &Document, options: &mut Options, pal: &Palette, focus: bool) {
+        let search = self.search.as_mut().unwrap();
+        let mut jump = false;
+        let mut close = false;
+        ui.horizontal(|ui| {
+            let response = ui.add(egui::TextEdit::singleline(&mut search.query).hint_text(t!(DiffSearch)).desired_width(150.0));
+            if focus { response.request_focus(); }
+            if response.changed() {
+                search.hits.clear();
+                search.index = 0;
+                if !search.query.is_empty() {
+                    for side in [1, 0] {
+                        search.hits.extend(doc.files[side].text.match_indices(&search.query).map(|(byte, _)| (side, byte)));
+                    }
+                }
+                jump = true;
+            }
+            let total = search.hits.len();
+            ui.weak(format!("{} / {total}", (search.index + 1).min(total)));
+            let enter = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if enter { response.request_focus(); }
+            if button(ui, pal, icon::CARET_UP, t!(DiffMatchPrev), total > 0) && total > 0 {
+                search.index = (search.index + total - 1) % total;
+                jump = true;
+            }
+            if (button(ui, pal, icon::CARET_DOWN, t!(DiffMatchNext), total > 0) || enter) && total > 0 {
+                search.index = (search.index + 1) % total;
+                jump = true;
+            }
+            close = button(ui, pal, icon::X, t!(Close), true) || ui.input(|i| i.key_pressed(Key::Escape));
+        });
+        if jump {
+            self.selection = None;
+            if let Some(&(side, byte)) = search.hits.get(search.index) {
+                let file = &doc.files[side];
+                let line = file.line_index(byte);
+                let block = doc.blocks.partition_point(|b| b.lines[side].end <= line);
+                options.fold = false;
+                self.layout = Layout::build(doc, self.layout.mode, false);
+                let row = self.layout.spans[block].rows[side].start + line - doc.blocks[block].lines[side].start;
+                self.y[side] = (row as f32 - 3.0).max(0.0);
+                self.y[1-side] = (self.layout.map(side, row as f32) - 3.0).max(0.0);
+                let lane = if self.layout.mode == Mode::Unified { 1 } else { side };
+                let column = file.text[file.start(line)..byte].chars().count();
+                self.x[lane] = column.saturating_sub(8) as f32 * ui.fonts_mut(|f| f.glyph_width(&paint::font(), '0'));
+                self.selection = Some(Selection { side, anchor: byte, head: byte + search.query.len() });
+            }
+        }
+        if close { self.search = None; }
+    }
+}

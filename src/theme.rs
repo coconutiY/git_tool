@@ -11,8 +11,9 @@ pub struct Palette {
     pub diff_del: Color32,
     /// diff hunk 头
     pub diff_hunk: Color32,
-    /// diff 元信息
-    pub diff_meta: Color32,
+    pub syntax_comment: Color32,
+    pub syntax_string: Color32,
+    pub syntax_name: Color32,
     /// 普通文本
     pub text: Color32,
     /// 弱化文本
@@ -30,6 +31,20 @@ pub struct Palette {
     /// 图标颜色
     pub icon_folder: Color32,
     pub icon_file: Color32,
+    /// 弹窗/浮层背景色
+    pub panel_bg: Color32,
+    /// 引用标签颜色：HEAD（黄）/ 本地分支（绿）/ 远程分支（紫）/ Tag（蓝）
+    pub ref_head: Color32,
+    pub ref_local: Color32,
+    pub ref_remote: Color32,
+    pub ref_tag: Color32,
+    /// 分支路线图调色板（按泳道颜色编号循环取色）
+    pub graph: [Color32; 8],
+    /// 日志行：鼠标悬停 / 选中背景
+    pub row_hover: Color32,
+    pub row_selected: Color32,
+    /// 中央内容区背景（用于空心节点/叠放标签的遮罩色）
+    pub canvas_bg: Color32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,7 +208,9 @@ pub fn palette(dark: bool) -> Palette {
             diff_add: Color32::from_rgb(0x4e, 0xc9, 0x80),
             diff_del: Color32::from_rgb(0xf1, 0x6c, 0x6c),
             diff_hunk: Color32::from_rgb(0x56, 0x9c, 0xd6),
-            diff_meta: Color32::from_rgb(0x85, 0x85, 0x85),
+            syntax_comment: Color32::from_rgb(0x83, 0xb5, 0x6b),
+            syntax_string: Color32::from_rgb(0xd6, 0x9d, 0x85),
+            syntax_name: Color32::from_rgb(0xdc, 0xdc, 0xaa),
             text: DARK_TEXT,
             muted: Color32::from_rgb(0x85, 0x85, 0x85),
             accent_green: Color32::from_rgb(0x4e, 0xc9, 0x80),
@@ -206,13 +223,33 @@ pub fn palette(dark: bool) -> Palette {
             st_q: Color32::from_rgb(0x9a, 0x9a, 0x9a),
             icon_folder: Color32::from_rgb(0xdc, 0xdc, 0xaa),
             icon_file: Color32::from_rgb(0xb0, 0xb0, 0xb0),
+            panel_bg: Color32::from_rgb(0x25, 0x25, 0x26),
+            ref_head: Color32::from_rgb(0xe5, 0xc0, 0x7b),
+            ref_local: Color32::from_rgb(0x98, 0xc3, 0x79),
+            ref_remote: Color32::from_rgb(0xc6, 0x78, 0xdd),
+            ref_tag: Color32::from_rgb(0x61, 0xaf, 0xef),
+            graph: [
+                Color32::from_rgb(100, 170, 240),
+                Color32::from_rgb(240, 160, 80),
+                Color32::from_rgb(120, 210, 140),
+                Color32::from_rgb(220, 120, 200),
+                Color32::from_rgb(240, 210, 90),
+                Color32::from_rgb(100, 210, 210),
+                Color32::from_rgb(240, 110, 110),
+                Color32::from_rgb(170, 150, 240),
+            ],
+            row_hover: Color32::from_white_alpha(14),
+            row_selected: Color32::from_rgb(0x09, 0x47, 0x71),
+            canvas_bg: DARK_PANEL,
         }
     } else {
         Palette {
             diff_add: Color32::from_rgb(0x2e, 0x8b, 0x57),
             diff_del: Color32::from_rgb(0xcc, 0x33, 0x33),
             diff_hunk: Color32::from_rgb(0x04, 0x51, 0xa5),
-            diff_meta: Color32::from_rgb(0x6e, 0x76, 0x81),
+            syntax_comment: Color32::from_rgb(0x00, 0x70, 0x00),
+            syntax_string: Color32::from_rgb(0xa3, 0x15, 0x15),
+            syntax_name: Color32::from_rgb(0x79, 0x5e, 0x26),
             text: LIGHT_TEXT,
             muted: Color32::from_rgb(0x6e, 0x76, 0x81),
             accent_green: Color32::from_rgb(0x2e, 0x8b, 0x57),
@@ -225,6 +262,24 @@ pub fn palette(dark: bool) -> Palette {
             st_q: Color32::from_rgb(0x6e, 0x76, 0x81),
             icon_folder: Color32::from_rgb(0xc0, 0x8a, 0x3e),
             icon_file: Color32::from_rgb(0x77, 0x77, 0x77),
+            panel_bg: Color32::from_rgb(0xfc, 0xfc, 0xfc),
+            ref_head: Color32::from_rgb(0xb7, 0x79, 0x1f),
+            ref_local: Color32::from_rgb(0x2e, 0x8b, 0x57),
+            ref_remote: Color32::from_rgb(0x8e, 0x44, 0xad),
+            ref_tag: Color32::from_rgb(0x04, 0x51, 0xa5),
+            graph: [
+                Color32::from_rgb(0, 120, 212),
+                Color32::from_rgb(198, 120, 20),
+                Color32::from_rgb(46, 139, 87),
+                Color32::from_rgb(166, 38, 164),
+                Color32::from_rgb(160, 130, 0),
+                Color32::from_rgb(0, 140, 150),
+                Color32::from_rgb(210, 60, 60),
+                Color32::from_rgb(110, 90, 210),
+            ],
+            row_hover: Color32::from_black_alpha(12),
+            row_selected: Color32::from_rgb(0xcc, 0xe8, 0xf9),
+            canvas_bg: LIGHT_PANEL,
         }
     }
 }
@@ -283,8 +338,12 @@ pub mod icon {
     pub const ARROW_LEFT: &str = "\u{E058}";
     pub const ARROW_CLOCKWISE: &str = "\u{E036}";
     pub const PLUS: &str = "\u{E3D4}";
+    pub const MINUS: &str = "\u{E32A}";
     pub const X: &str = "\u{E4F6}";
+    /// 上一处差异 / 上一个匹配
+    pub const CARET_UP: &str = "\u{E13C}";
     pub const CARET_DOWN: &str = "\u{E136}";
+    pub const CARET_LEFT: &str = "\u{E138}";
     pub const CARET_RIGHT: &str = "\u{E13A}";
     pub const CHECK: &str = "\u{E182}";
     pub const WARNING: &str = "\u{E4E0}";
@@ -294,6 +353,25 @@ pub mod icon {
     pub const PALETTE: &str = "\u{E6C8}";
     pub const TRASH: &str = "\u{E4A6}";
     pub const MAGNIFYING_GLASS: &str = "\u{E30C}";
+    pub const BELL: &str = "\u{E0CE}";
+    // 提交日志工具栏
+    /// 搜索框前置放大镜
+    pub const SEARCH: &str = "\u{E30C}";
+    /// 正则匹配开关（.*）
+    pub const REGEX: &str = "\u{E6EE}";
+    /// 区分大小写开关（Cc）
+    pub const CASE_SENSITIVE: &str = "\u{ED34}";
+    /// 刷新提交日志
+    pub const REFRESH: &str = "\u{E036}";
+    /// 列表控制（眼睛）
+    pub const EYE: &str = "\u{E220}";
+    /// 筛选：分支 / 用户 / 日期 / 路径
+    pub const FILTER_BRANCH: &str = "\u{E278}";
+    pub const FILTER_USER: &str = "\u{E4C2}";
+    pub const FILTER_DATE: &str = "\u{E108}";
+    pub const FILTER_PATH: &str = "\u{E39C}";
+    /// 引用标签（空心标签图标）
+    pub const TAG: &str = "\u{E478}";
 }
 
 /// 按文件名/扩展名选文件图标

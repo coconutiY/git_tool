@@ -1,11 +1,42 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod snapshot;
+pub use snapshot::{Comparison, Snapshot, Version};
+
+/// 当前可执行文件路径（用作 GIT_ASKPASS）
+pub fn askpass_exe() -> String {
+    std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
 #[derive(Clone, Debug)]
 pub struct StatusEntry {
     pub path: String,
+    pub old_path: Option<String>,
     pub index: char,   // 暂存区状态: M/A/D/R/?/.
     pub worktree: char, // 工作区状态
+}
+
+/// 引用类型：决定标签图标颜色与气泡排序
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RefKind {
+    /// 当前检出位置（黄色）
+    Head,
+    /// 本地分支（绿色）
+    LocalBranch,
+    /// 远程跟踪分支（紫色）
+    RemoteBranch,
+    /// Git Tag（蓝色）
+    Tag,
+}
+
+/// 提交上的一个结构化引用（不再依赖 `%D` 展示字符串）
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefLabel {
+    pub kind: RefKind,
+    pub name: String,
 }
 
 #[derive(Clone, Debug)]
@@ -13,10 +44,14 @@ pub struct Commit {
     pub hash: String,
     pub short: String,
     pub author: String,
-    pub time: String,
+    /// 作者时间戳（Unix 秒），供日期筛选与列表时间格式化使用
+    pub timestamp: i64,
     pub subject: String,
-    pub refs: String,
+    /// 指向该提交的结构化引用（HEAD → 本地分支 → 远程分支 → Tag）
+    pub refs: Vec<RefLabel>,
     pub parents: Vec<String>,
+    /// 本次提交改动的文件路径（相对仓库根），供路径筛选使用
+    pub files: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -41,6 +76,28 @@ pub enum ResetMode {
     Hard,
 }
 
+/// 仓库中正在进行中的 Git 操作（用于冲突解决与中止/继续）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpKind {
+    Merge,
+    CherryPick,
+    Revert,
+    Rebase,
+}
+
+impl OpKind {
+    /// 界面展示用的操作名称之一（随当前语言变化）
+    pub fn label(self) -> &'static str {
+        match self {
+            OpKind::Merge => crate::t!(OpMerge),
+            OpKind::CherryPick => crate::t!(OpCherryPick),
+            OpKind::Revert => crate::t!(OpRevert),
+            OpKind::Rebase => crate::t!(OpRebase),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct Git {
     pub root: PathBuf,
 }
@@ -53,7 +110,7 @@ impl Git {
             .arg(path)
             .args(["rev-parse", "--show-toplevel"])
             .output()
-            .map_err(|e| format!("无法执行 git: {e}"))?;
+            .map_err(|e| crate::tr!(GitExecFailed, e))?;
         if !out.status.success() {
             return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
         }
@@ -64,30 +121,158 @@ impl Git {
     }
 
     fn cmd_raw(&self, args: &[&str]) -> Result<(bool, String, String), String> {
-        let out = Command::new("git")
-            .arg("-C")
+        self.cmd_raw_env(args, &[])
+    }
+
+    fn cmd_raw_env(
+        &self,
+        args: &[&str],
+        extra_env: &[(String, String)],
+    ) -> Result<(bool, String, String), String> {
+        let out = self.output(args, extra_env)?;
+        Ok((
+            out.status.success(),
+            crate::credential::redact(&String::from_utf8_lossy(&out.stdout)),
+            crate::credential::redact(&String::from_utf8_lossy(&out.stderr)),
+        ))
+    }
+
+    fn output(&self, args: &[&str], extra_env: &[(String, String)]) -> Result<std::process::Output, String> {
+        let mut cmd = Command::new("git");
+        cmd.arg("-C")
             .arg(&self.root)
             .args(["-c", "core.quotepath=false"])
             .args(args)
             // 避免 cherry-pick/revert --continue 拉起编辑器阻塞子进程
             .env("GIT_EDITOR", "true")
             .env("GIT_SEQUENCE_EDITOR", "true")
-            .output()
-            .map_err(|e| format!("无法执行 git: {e}"))?;
-        Ok((
-            out.status.success(),
-            String::from_utf8_lossy(&out.stdout).to_string(),
-            String::from_utf8_lossy(&out.stderr).to_string(),
-        ))
+            // 网络操作不要在终端等待输入凭据，拿不到就报错返回
+            .env("GIT_TERMINAL_PROMPT", "0");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().map_err(|e| crate::tr!(GitExecFailed, e))
     }
 
     fn cmd(&self, args: &[&str]) -> Result<String, String> {
         let (ok, stdout, stderr) = self.cmd_raw(args)?;
         if !ok {
             let msg = stderr.trim();
-            return Err(if msg.is_empty() { "git 命令失败".to_string() } else { msg.to_string() });
+            return Err(if msg.is_empty() {
+                crate::t!(GitCommandFailed).to_string()
+            } else {
+                msg.to_string()
+            });
         }
         Ok(stdout)
+    }
+
+    fn cmd_env(&self, args: &[&str], extra_env: &[(String, String)]) -> Result<String, String> {
+        let (ok, stdout, stderr) = self.cmd_raw_env(args, extra_env)?;
+        if !ok {
+            let msg = stderr.trim();
+            return Err(if msg.is_empty() {
+                crate::t!(GitCommandFailed).to_string()
+            } else {
+                msg.to_string()
+            });
+        }
+        Ok(stdout)
+    }
+
+    /// 某分支对应远程的 URL
+    pub fn remote_url_for_branch(&self, branch: &str) -> Option<String> {
+        let remote = self
+            .upstream_remote(branch)
+            .or_else(|| self.default_remote())?;
+        self.cmd(&["remote", "get-url", &remote])
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// 从 URL 提取主机名，用于匹配凭证
+    pub fn host_from_url(url: &str) -> String {
+        let url = url.trim();
+        // scheme://user@host/... 或 scheme://host/...
+        if let Some(idx) = url.find("://") {
+            let after = &url[idx + 3..];
+            let authority = after.split('/').next().unwrap_or(after);
+            let hostport = authority.rsplit('@').next().unwrap_or(authority);
+            let host = hostport.split(':').next().unwrap_or(hostport);
+            return host.to_lowercase();
+        }
+        // scp 风格 user@host:path
+        if let Some((left, _)) = url.split_once(':') {
+            if let Some((_, host)) = left.rsplit_once('@') {
+                return host.to_lowercase();
+            }
+            return left.to_lowercase();
+        }
+        String::new()
+    }
+
+    fn askpass_env(&self, creds: &[(String, String)]) -> Vec<(String, String)> {
+        let mut env = vec![
+            ("GIT_ASKPASS".to_string(), askpass_exe()),
+            ("GT_ASKPASS_ACTIVE".to_string(), "1".to_string()),
+        ];
+        for (k, v) in creds {
+            env.push((k.clone(), v.clone()));
+        }
+        // SSH 口令同样走 askpass
+        env.push((
+            "SSH_ASKPASS".to_string(),
+            std::env::current_exe()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default(),
+        ));
+        env.push(("SSH_ASKPASS_REQUIRE".to_string(), "force".to_string()));
+        env
+    }
+
+    /// 推送分支；creds 为 (GT_ASKPASS_USER, GT_ASKPASS_PASS) 等额外环境
+    pub fn push_branch_env(
+        &self,
+        branch: &str,
+        creds: &[(String, String)],
+    ) -> Result<String, String> {
+        let env = self.askpass_env(creds);
+        if let Some(remote) = self.upstream_remote(branch) {
+            self.cmd_env(
+                &["push", &remote, &format!("refs/heads/{branch}:refs/heads/{branch}")],
+                &env,
+            )
+        } else {
+            let remote = self.default_remote().ok_or_else(|| crate::t!(NoRemoteConfigured).to_string())?;
+            self.cmd_env(&["push", "-u", &remote, branch], &env)
+        }
+    }
+
+    pub fn update_branch_env(
+        &self,
+        branch: &str,
+        is_current: bool,
+        creds: &[(String, String)],
+    ) -> Result<String, String> {
+        let env = self.askpass_env(creds);
+        if is_current {
+            self.cmd_env(&["pull", "--no-edit"], &env)
+        } else if self.has_upstream(branch) {
+            let up = self.cmd(&["rev-parse", "--abbrev-ref", &format!("{branch}@{{upstream}}")])?;
+            let remote = self
+                .upstream_remote(branch)
+                .ok_or_else(|| crate::t!(UpstreamRemoteUnknown).to_string())?;
+            let remote_branch = up
+                .trim()
+                .strip_prefix(&format!("{remote}/"))
+                .unwrap_or(branch)
+                .to_string();
+            self.cmd_env(&["fetch", &remote, &remote_branch], &env)
+        } else {
+            let remote = self.default_remote().ok_or_else(|| crate::t!(NoRemoteConfigured).to_string())?;
+            self.cmd_env(&["fetch", &remote], &env)
+        }
     }
 
     pub fn status(&self) -> Result<Vec<StatusEntry>, String> {
@@ -101,35 +286,26 @@ impl Git {
             let mut chars = rec.chars();
             let kind = chars.next().unwrap();
             match kind {
-                '1' => {
-                    // 1 XY sub mH mI mW hH hI path
-                    let rest: Vec<&str> = rec.splitn(9, ' ').collect();
-                    if rest.len() >= 9 {
-                        let xy: Vec<char> = rest[1].chars().collect();
+                '1' | '2' => {
+                    // v2 的重命名记录比普通记录多一个相似度字段和一个 NUL 分隔的旧路径。
+                    let count = if kind == '2' { 10 } else { 9 };
+                    let rest: Vec<_> = rec.splitn(count, ' ').collect();
+                    let old_path = if kind == '2' { parts.next() } else { None };
+                    if rest.len() == count {
+                        let mut xy = rest[1].chars();
                         entries.push(StatusEntry {
-                            path: rest[8].to_string(),
-                            index: xy.first().copied().unwrap_or('.'),
-                            worktree: xy.get(1).copied().unwrap_or('.'),
+                            path: rest[count - 1].to_string(),
+                            old_path: old_path.map(str::to_owned),
+                            index: xy.next().unwrap_or('.'),
+                            worktree: xy.next().unwrap_or('.'),
                         });
                     }
-                }
-                '2' => {
-                    // 重命名: 1 XY ... path\0origPath —— 用 splitn 取路径后再跳过原名
-                    let rest: Vec<&str> = rec.splitn(10, ' ').collect();
-                    if rest.len() >= 10 {
-                        let xy: Vec<char> = rest[1].chars().collect();
-                        entries.push(StatusEntry {
-                            path: rest[9].to_string(),
-                            index: xy.first().copied().unwrap_or('R'),
-                            worktree: xy.get(1).copied().unwrap_or('.'),
-                        });
-                    }
-                    let _orig = parts.next(); // 跳过原路径
                 }
                 '?' => {
                     let path = &rec[2..];
                     entries.push(StatusEntry {
                         path: path.to_string(),
+                        old_path: None,
                         index: '?',
                         worktree: '?',
                     });
@@ -139,6 +315,7 @@ impl Git {
                     if rest.len() >= 11 {
                         entries.push(StatusEntry {
                             path: rest[10].to_string(),
+                            old_path: None,
                             index: 'U',
                             worktree: 'U',
                         });
@@ -151,33 +328,155 @@ impl Git {
         Ok(entries)
     }
 
+    /// 默认日志：HEAD 最近 `limit` 条（保留供测试/兼容使用）
+    #[allow(dead_code)]
     pub fn log(&self, limit: usize) -> Result<Vec<Commit>, String> {
         let n = format!("-{limit}");
-        let raw = self.cmd(&[
-            "log",
-            &n,
-            "--format=%H\x1f%h\x1f%an\x1f%ar\x1f%s\x1f%D\x1f%P\x1e",
-        ])?;
-        let mut commits = Vec::new();
-        for rec in raw.split('\x1e') {
-            let rec = rec.trim_start_matches('\n');
-            if rec.is_empty() {
-                continue;
-            }
-            let f: Vec<&str> = rec.split('\x1f').collect();
-            if f.len() >= 7 {
-                commits.push(Commit {
-                    hash: f[0].to_string(),
-                    short: f[1].to_string(),
-                    author: f[2].to_string(),
-                    time: f[3].to_string(),
-                    subject: f[4].to_string(),
-                    refs: f[5].to_string(),
-                    parents: f[6].split_whitespace().map(|s| s.to_string()).collect(),
-                });
+        self.log_with(&[n.as_str()], None, None)
+    }
+
+    /// 所有本地分支 + 所有远程跟踪分支 + HEAD（含游离 HEAD）的日志，去重后按拓扑与时间排序。
+    ///
+    /// `skip`/`limit` 用于滚动分批加载：只取排序后的第 skip..skip+limit 条。
+    /// 不包含 stash 等无关引用。
+    pub fn log_all_branches(&self, skip: usize, limit: usize) -> Result<Vec<Commit>, String> {
+        let mut args: Vec<String> = Vec::new();
+        args.push("--branches".to_string());
+        args.push("--remotes".to_string());
+        args.push("HEAD".to_string());
+        self.log_with_args(&args, skip, limit)
+    }
+
+    /// 指定分支（或 HEAD）可达历史的并集，自动去重。
+    /// 用于分支筛选：直接从 Git 获取历史，而不是仅过滤已加载的 500 条。
+    pub fn log_for_refs(&self, refs: &[String], skip: usize, limit: usize) -> Result<Vec<Commit>, String> {
+        if refs.is_empty() {
+            return Ok(Vec::new());
+        }
+        // 以 `--` 结束 revision，避免与路径歧义；分支名在 UI 中来自 for-each-ref，可信
+        let args: Vec<String> = refs.to_vec();
+        self.log_with_args(&args, skip, limit)
+    }
+
+    #[allow(dead_code)]
+    fn log_with(&self, revs: &[&str], skip: Option<usize>, limit: Option<usize>) -> Result<Vec<Commit>, String> {
+        let args: Vec<String> = revs.iter().map(|s| s.to_string()).collect();
+        self.log_with_args(&args, skip.unwrap_or(0), limit.unwrap_or(usize::MAX))
+    }
+
+    fn log_with_args(&self, revs: &[String], skip: usize, limit: usize) -> Result<Vec<Commit>, String> {
+        let mut args: Vec<String> = vec!["log".to_string()];
+        if skip > 0 {
+            args.push(format!("--skip={skip}"));
+        }
+        if limit != usize::MAX {
+            args.push(format!("-{limit}"));
+        }
+        // --topo-order 保证子提交在父提交之前；--date-order 同层按时间排序
+        args.push("--topo-order".to_string());
+        // 记录以 \x1e 开头：`--name-only -z` 会把每个提交改动的路径以 \0 追加在记录末尾，
+        // 这样路径筛选用本地内存过滤，不必每次起新 git 进程。
+        args.push(
+            "--format=%x1e%H\x1f%h\x1f%an\x1f%at\x1f%s\x1f%P".to_string(),
+        );
+        args.push("--name-only".to_string());
+        args.push("-z".to_string());
+        args.extend(revs.iter().cloned());
+        args.push("--".to_string());
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let raw = self.cmd(&arg_refs)?;
+        let mut commits = parse_log(&raw);
+        // 结构化引用：一次性取全部 refs（含附注标签解引用后的提交），再按 hash 归属
+        if !commits.is_empty() {
+            let refs = self.ref_labels().unwrap_or_default();
+            for c in &mut commits {
+                if let Some(r) = refs.get(&c.hash) {
+                    c.refs = r.clone();
+                }
             }
         }
         Ok(commits)
+    }
+
+    /// 读取所有引用并归属到提交：HEAD（当前检出位置）、本地分支、远程分支、Tag。
+    /// 附注标签通过 `%(*objectname)` 解引用到标签指向的提交。
+    fn ref_labels(&self) -> Result<std::collections::HashMap<String, Vec<RefLabel>>, String> {
+        // %(HEAD) 为 "*" 时表示 HEAD 指向该引用
+        let raw = self.cmd(&[
+            "for-each-ref",
+            "--format=%(refname)%1f%(objectname)%1f%(*objectname)%1f%(HEAD)",
+            "refs/heads",
+            "refs/remotes",
+            "refs/tags",
+        ])?;
+        let mut map: std::collections::HashMap<String, Vec<RefLabel>> =
+            std::collections::HashMap::new();
+        let head_hash = self
+            .cmd(&["rev-parse", "--verify", "HEAD"])
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        // 游离 HEAD：没有分支指向它时仍要显示 HEAD 标签
+        if let Some(h) = &head_hash {
+            map.entry(h.clone()).or_default();
+        }
+        for line in raw.lines() {
+            let line = line.trim_end_matches('\r');
+            if line.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = line.split('\x1f').collect();
+            if parts.len() < 4 {
+                continue;
+            }
+            let full = parts[0];
+            let obj = parts[1];
+            let deref = parts[2];
+            let is_head = parts[3].trim() == "*";
+            // 附注标签的 objectname 是 tag 对象，*objectname 才是它指向的提交；轻量标签两者相同
+            let target = if deref.is_empty() { obj } else { deref };
+            if full.starts_with("refs/remotes/") && full.ends_with("/HEAD") {
+                continue;
+            }
+            let (kind, name) = if let Some(n) = full.strip_prefix("refs/heads/") {
+                (RefKind::LocalBranch, n.to_string())
+            } else if let Some(n) = full.strip_prefix("refs/remotes/") {
+                (RefKind::RemoteBranch, n.to_string())
+            } else if let Some(n) = full.strip_prefix("refs/tags/") {
+                (RefKind::Tag, n.to_string())
+            } else {
+                continue;
+            };
+            let entry = map.entry(target.to_string()).or_default();
+            if !entry.iter().any(|r| r.kind == kind && r.name == name) {
+                entry.push(RefLabel { kind, name });
+            }
+            if is_head && !entry.iter().any(|r| r.kind == RefKind::Head) {
+                entry.push(RefLabel {
+                    kind: RefKind::Head,
+                    name: "HEAD".to_string(),
+                });
+            }
+        }
+        // 游离 HEAD（detached）：没有分支标记 HEAD 时，给 HEAD 所在提交补一个 HEAD 标签
+        if let Some(h) = &head_hash {
+            let entry = map.entry(h.clone()).or_default();
+            let attached = entry.iter().any(|r| r.kind == RefKind::Head);
+            if !attached {
+                // 若当前有分支指向该提交（正常检出），for-each-ref 已给出 %(HEAD)=*
+                let has_local = entry.iter().any(|r| r.kind == RefKind::LocalBranch);
+                if !has_local {
+                    entry.push(RefLabel {
+                        kind: RefKind::Head,
+                        name: "HEAD".to_string(),
+                    });
+                }
+            }
+        }
+        for v in map.values_mut() {
+            v.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.name.cmp(&b.name)));
+        }
+        Ok(map)
     }
 
     pub fn branches(&self) -> Result<(Vec<String>, String), String> {
@@ -205,29 +504,36 @@ impl Git {
             .collect())
     }
 
-    /// 查看单文件 diff：staged=true 看暂存区 vs HEAD，否则看工作区 vs 暂存区
-    pub fn diff_file(&self, path: &str, staged: bool) -> Result<String, String> {
-        let mut args = vec!["diff", "--no-color", "--no-ext-diff"];
-        if staged {
-            args.push("--cached");
-        }
-        args.push("--");
-        args.push(path);
-        let out = self.cmd(&args)?;
-        if out.is_empty() {
-            // 可能是未跟踪文件，直接展示内容
-            let full = self.root.join(path);
-            if full.exists() {
-                let content = std::fs::read_to_string(&full).unwrap_or_default();
-                let mut s = format!("--- /dev/null\n+++ b/{path}\n");
-                for line in content.lines() {
-                    s.push('+');
-                    s.push_str(line);
-                    s.push('\n');
-                }
-                return Ok(s);
+    /// 各分支末端对应的提交哈希：(显示名, 完整 hash)，含本地分支与远程跟踪分支（排除 */HEAD）。
+    #[allow(dead_code)]
+    pub fn branch_tips(&self) -> Result<Vec<(String, String)>, String> {
+        // refname:lstrip=2 去掉 refs/heads 或 refs/remotes 前缀，使本地与远程短名风格一致
+        let raw = self.cmd(&[
+            "for-each-ref",
+            "--format=%(refname:lstrip=2)%1f%(objectname)%1f%(refname)",
+            "refs/heads",
+            "refs/remotes",
+        ])?;
+        let mut out = Vec::new();
+        for line in raw.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
             }
+            let parts: Vec<&str> = line.split('\x1f').collect();
+            if parts.len() < 3 {
+                continue;
+            }
+            let name = parts[0];
+            let hash = parts[1];
+            let full = parts[2];
+            // refs/remotes/origin/HEAD 是符号引用，不当作分支
+            if full.ends_with("/HEAD") || name.is_empty() {
+                continue;
+            }
+            out.push((name.to_string(), hash.to_string()));
         }
+        out.sort();
         Ok(out)
     }
 
@@ -262,7 +568,7 @@ impl Git {
         ])?;
         let f: Vec<&str> = raw.splitn(7, '\x1f').collect();
         if f.len() < 7 {
-            return Err(format!("无法解析提交信息: {raw}"));
+            return Err(crate::tr!(GitParseCommitFailed, raw));
         }
         Ok(CommitInfo {
             hash: f[0].trim().to_string(),
@@ -275,36 +581,14 @@ impl Git {
         })
     }
 
-    /// 某次提交改动的文件列表（含状态字母）。根提交和合并提交都按“相对第一个父提交”处理。
-    pub fn commit_files(&self, hash: &str) -> Result<Vec<CommitFile>, String> {
-        let raw = self.cmd(&[
-            "diff-tree",
-            "--root",
-            "--no-commit-id",
-            "-r",
-            "-M",
-            "-m",
-            "--first-parent",
-            "--name-status",
-            "-z",
-            hash,
-        ])?;
-        parse_name_status(&raw)
-    }
-
-    /// 某次提交中单个文件的 diff
-    pub fn commit_file_diff(&self, hash: &str, path: &str) -> Result<String, String> {
-        self.cmd(&[
-            "show",
-            "--no-color",
-            "--no-ext-diff",
-            "--format=",
-            "-m",
-            "--first-parent",
-            hash,
-            "--",
-            path,
-        ])
+    /// 变更列表和快照必须使用同一对提交，尤其不能混入合并提交的其他父版本。
+    pub fn commit_files(&self, info: &CommitInfo) -> Result<Vec<CommitFile>, String> {
+        let mut args = vec!["diff-tree", "--root", "--no-commit-id", "-r", "-M", "--name-status", "-z"];
+        if let Some(parent) = info.parents.first() {
+            args.push(parent);
+        }
+        args.extend([info.hash.as_str(), "--"]);
+        parse_name_status(&self.cmd(&args)?)
     }
 
     /// 列出仓库中的跟踪文件（已提交 + 暂存区），用于文件树
@@ -325,9 +609,12 @@ impl Git {
         self.cmd(&["branch", name, base]).map(|_| ())
     }
 
-    /// 工作树与某分支末端之间的差异
-    pub fn diff_with_worktree(&self, branch: &str) -> Result<String, String> {
-        self.cmd(&["diff", "--no-color", "--no-ext-diff", branch])
+    /// 固定分支末端，避免切换文件时分支恰好移动导致列表与正文不一致。
+    pub fn branch_files(&self, branch: &str) -> Result<(String, Vec<CommitFile>), String> {
+        let rev = self.cmd(&["rev-parse", "--verify", "--end-of-options", &format!("{branch}^{{commit}}")])?;
+        let hash = rev.trim();
+        let raw = self.cmd(&["diff", "--no-ext-diff", "--name-status", "-z", "-M", hash, "--"])?;
+        Ok((hash.to_owned(), parse_name_status(&raw)?))
     }
 
     /// 在指定路径检出某分支的附加工作树
@@ -340,11 +627,59 @@ impl Git {
     }
 
     /// 默认远程名（git remote 的第一项）
+    /// 列出所有远程仓库：(名称, 地址)
+    pub fn remotes(&self) -> Result<Vec<(String, String)>, String> {
+        let names = self.cmd(&["remote"])?;
+        let mut out = Vec::new();
+        for name in names.lines().map(str::trim).filter(|s| !s.is_empty()) {
+            let url = self
+                .cmd(&["remote", "get-url", name])
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            out.push((name.to_string(), url));
+        }
+        Ok(out)
+    }
+
+    pub fn add_remote(&self, name: &str, url: &str) -> Result<(), String> {
+        self.cmd(&["remote", "add", name, url]).map(|_| ())
+    }
+
+    pub fn set_remote_url(&self, name: &str, url: &str) -> Result<(), String> {
+        self.cmd(&["remote", "set-url", name, url]).map(|_| ())
+    }
+
+    pub fn rename_remote(&self, old: &str, new: &str) -> Result<(), String> {
+        self.cmd(&["remote", "rename", old, new]).map(|_| ())
+    }
+
+    pub fn remove_remote(&self, name: &str) -> Result<(), String> {
+        self.cmd(&["remote", "remove", name]).map(|_| ())
+    }
+
     pub fn default_remote(&self) -> Option<String> {
         self.cmd(&["remote"])
             .ok()
             .and_then(|out| out.lines().next().map(|s| s.to_string()))
             .filter(|s| !s.is_empty())
+    }
+
+    /// 分支对应的上游远程名（没有则 None）
+    pub fn upstream_remote(&self, branch: &str) -> Option<String> {
+        let spec = format!("{branch}@{{upstream}}");
+        let up = self.cmd(&["rev-parse", "--abbrev-ref", &spec]).ok()?;
+        let up = up.trim();
+        if up.is_empty() {
+            return None;
+        }
+        // remote/branch → remote；若远程名本身含 '/' 则通过已知远程名匹配前缀
+        let remotes = self.remotes().ok()?;
+        remotes
+            .into_iter()
+            .map(|(n, _)| n)
+            .filter(|n| up.starts_with(&format!("{n}/")))
+            .max_by_key(|n| n.len())
     }
 
     pub fn has_upstream(&self, branch: &str) -> bool {
@@ -354,26 +689,19 @@ impl Git {
             .unwrap_or(false)
     }
 
-    /// 推送分支：已跟踪则直接 push，否则 push -u <remote> <branch>
+    /// 推送分支（无额外凭据环境；测试用）
+    #[cfg(test)]
     pub fn push_branch(&self, branch: &str) -> Result<String, String> {
-        if self.has_upstream(branch) {
-            self.cmd(&["push"])
-        } else {
-            let remote = self.default_remote().ok_or("没有配置远程仓库")?;
-            self.cmd(&["push", "-u", &remote, branch])
-        }
+        self.push_branch_env(branch, &[])
     }
 
-    /// 更新分支：当前分支执行 pull；非当前分支执行 fetch（合并需先切换）
-    pub fn update_branch(&self, _branch: &str, is_current: bool) -> Result<String, String> {
-        if is_current {
-            self.cmd(&["pull", "--no-edit"])
-        } else {
-            let remote = self.default_remote().ok_or("没有配置远程仓库")?;
-            self.cmd(&["fetch", &remote])
-        }
+    /// 更新分支（无额外凭据环境；测试用）
+    #[cfg(test)]
+    pub fn update_branch(&self, branch: &str, is_current: bool) -> Result<String, String> {
+        self.update_branch_env(branch, is_current, &[])
     }
 
+    #[allow(dead_code)]
     pub fn create_branch(&self, name: &str, checkout: bool) -> Result<(), String> {
         if checkout {
             self.cmd(&["checkout", "-b", name]).map(|_| ())
@@ -387,6 +715,7 @@ impl Git {
         self.cmd(&["branch", flag, name]).map(|_| ())
     }
 
+    #[allow(dead_code)]
     pub fn merge(&self, branch: &str) -> Result<String, String> {
         self.cmd(&["merge", "--no-edit", branch])
     }
@@ -404,16 +733,16 @@ impl Git {
     }
 
     /// 是否处于合并/拣选/回滚进行中（MERGE_HEAD / CHERRY_PICK_HEAD / REVERT_HEAD 存在）
-    pub fn op_in_progress(&self) -> Option<String> {
-        for (file, name) in [
-            ("MERGE_HEAD", "合并"),
-            ("CHERRY_PICK_HEAD", "Cherry-pick"),
-            ("REVERT_HEAD", "Revert"),
-            ("REBASE_HEAD", "Rebase"),
+    pub fn op_in_progress(&self) -> Option<OpKind> {
+        for (file, kind) in [
+            ("MERGE_HEAD", OpKind::Merge),
+            ("CHERRY_PICK_HEAD", OpKind::CherryPick),
+            ("REVERT_HEAD", OpKind::Revert),
+            ("REBASE_HEAD", OpKind::Rebase),
         ] {
             let p = self.root.join(".git").join(file);
             if p.exists() {
-                return Some(name.to_string());
+                return Some(kind);
             }
         }
         None
@@ -456,8 +785,8 @@ impl Git {
                 }
                 let full = self.root.join(path);
                 std::fs::create_dir_all(full.parent().unwrap_or(&self.root))
-                    .map_err(|e| format!("创建目录失败: {e}"))?;
-                std::fs::write(&full, merged).map_err(|e| format!("写入文件失败: {e}"))?;
+                    .map_err(|e| crate::tr!(CreateDirFailed, e))?;
+                std::fs::write(&full, merged).map_err(|e| crate::tr!(WriteFileFailed, e))?;
                 self.cmd(&["add", "--", path]).map(|_| ())?;
             }
         }
@@ -467,28 +796,28 @@ impl Git {
     /// 中止进行中的合并/拣选/回滚
     pub fn abort_op(&self) -> Result<(), String> {
         if let Some(op) = self.op_in_progress() {
-            match op.as_str() {
-                "合并" => self.cmd(&["merge", "--abort"]).map(|_| ()),
-                "Cherry-pick" => self.cmd(&["cherry-pick", "--abort"]).map(|_| ()),
-                "Revert" => self.cmd(&["revert", "--abort"]).map(|_| ()),
-                _ => Err(format!("暂不支持中止 {op}")),
+            match op {
+                OpKind::Merge => self.cmd(&["merge", "--abort"]).map(|_| ()),
+                OpKind::CherryPick => self.cmd(&["cherry-pick", "--abort"]).map(|_| ()),
+                OpKind::Revert => self.cmd(&["revert", "--abort"]).map(|_| ()),
+                OpKind::Rebase => Err(crate::tr!(UnsupportedAbort, op.label())),
             }
         } else {
-            Err("当前没有进行中的操作".into())
+            Err(crate::t!(NoOpInProgress).into())
         }
     }
 
     /// 冲突全部解决后继续（提交）
     pub fn continue_op(&self) -> Result<(), String> {
         if let Some(op) = self.op_in_progress() {
-            match op.as_str() {
-                "合并" => self.cmd(&["commit", "--no-edit"]).map(|_| ()),
-                "Cherry-pick" => self.cmd(&["cherry-pick", "--continue"]).map(|_| ()),
-                "Revert" => self.cmd(&["revert", "--continue"]).map(|_| ()),
-                _ => Err(format!("暂不支持继续 {op}")),
+            match op {
+                OpKind::Merge => self.cmd(&["commit", "--no-edit"]).map(|_| ()),
+                OpKind::CherryPick => self.cmd(&["cherry-pick", "--continue"]).map(|_| ()),
+                OpKind::Revert => self.cmd(&["revert", "--continue"]).map(|_| ()),
+                OpKind::Rebase => Err(crate::tr!(UnsupportedContinue, op.label())),
             }
         } else {
-            Err("当前没有进行中的操作".into())
+            Err(crate::t!(NoOpInProgress).into())
         }
     }
 
@@ -524,7 +853,48 @@ pub struct CommitInfo {
 #[derive(Clone, Debug)]
 pub struct CommitFile {
     pub path: String,
+    pub old_path: Option<String>,
     pub status: char,
+}
+
+/// 解析 `git log --format=%x1e... --name-only -z` 的输出。
+///
+/// 每条记录以 `\x1e` 开头，头部字段用 `\x1f` 分隔；头部之后是 `\0` 包裹的
+/// 改动文件路径（可能以 `\n` 开头，需剥掉）。路径里本身可能含换行或 `\x1f`，所以不能按行切。
+fn parse_log(raw: &str) -> Vec<Commit> {
+    let mut commits = Vec::new();
+    for rec in raw.split('\x1e').skip(1) {
+        // 头部字段不含 `\0`：第一个 `\0` 之前是 commit 元信息
+        let (header, rest) = match rec.split_once('\0') {
+            Some((h, r)) => (h, r),
+            None => (rec, ""),
+        };
+        let f: Vec<&str> = header.split('\x1f').collect();
+        if f.len() < 6 {
+            continue;
+        }
+        // 路径段以 \0 结尾，下一段不以 \n 开头就是下一条记录（其实上面已经按 \x1e 切过了）
+        let files: Vec<String> = rest
+            .split('\0')
+            .map(|p| p.trim_start_matches('\n'))
+            .filter(|p| !p.is_empty())
+            .map(|p| {
+                // core.quotepath=false 时中文不再转义；统一用 / 便于后续前缀匹配
+                p.replace('\\', "/")
+            })
+            .collect();
+        commits.push(Commit {
+            hash: f[0].to_string(),
+            short: f[1].to_string(),
+            author: f[2].to_string(),
+            timestamp: f[3].trim().parse::<i64>().unwrap_or(0),
+            subject: f[4].to_string(),
+            refs: Vec::new(),
+            parents: f[5].split_whitespace().map(|s| s.to_string()).collect(),
+            files,
+        });
+    }
+    commits
 }
 
 fn parse_name_status(raw: &str) -> Result<Vec<CommitFile>, String> {
@@ -532,16 +902,9 @@ fn parse_name_status(raw: &str) -> Result<Vec<CommitFile>, String> {
     let mut files = Vec::new();
     while let Some(status) = parts.next() {
         let status = status.chars().next().unwrap_or('?');
-        let path = match parts.next() {
-            Some(p) => p.to_string(),
-            None => break,
-        };
-        let path = if status == 'R' || status == 'C' {
-            parts.next().unwrap_or(&path).to_string()
-        } else {
-            path
-        };
-        files.push(CommitFile { path, status });
+        let mut next_path = || parts.next().map(str::to_owned).ok_or_else(|| crate::t!(GitCommandFailed).to_owned());
+        let old_path = matches!(status, 'R' | 'C').then(&mut next_path).transpose()?;
+        files.push(CommitFile { path: next_path()?, old_path, status });
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(files)
@@ -599,6 +962,81 @@ mod tests {
         let st = git.status().unwrap();
         let r = st.iter().find(|e| e.path == "renamed.txt").unwrap_or_else(|| panic!("{st:?}"));
         assert_eq!(r.index, 'R');
+        assert_eq!(r.old_path.as_deref(), Some("keep.txt"));
+        let pair = Comparison::work(&r.path, Some(r), false);
+        assert_eq!(texts(&git, &pair), [Some("hello\n".into()), Some("hello\n".into())]);
+        git.cmd(&["commit", "-qm", "rename"]).unwrap();
+        let info = git.commit_info("HEAD").unwrap();
+        let renamed = git.commit_files(&info).unwrap();
+        assert_eq!(renamed[0].old_path, r.old_path);
+        assert_eq!(texts(&git, &Comparison::commit(&info, &renamed[0])), [Some("hello\n".into()), Some("hello\n".into())]);
+    }
+
+    fn texts(git: &Git, pair: &Comparison) -> [Option<String>; 2] {
+        pair.read(git).unwrap().map(|s| match s {
+            Snapshot::Text(text) => Some(text),
+            Snapshot::Missing => None,
+            Snapshot::Binary => panic!("unexpected binary"),
+        })
+    }
+
+    #[test]
+    fn snapshots_distinguish_index_worktree_and_missing_files() {
+        let dir = scratch_repo("snapshots");
+        let git = Git::open(&dir).unwrap();
+        let path = "keep.txt";
+        let clean = Comparison::work(path, None, false);
+        assert!(clean.preview());
+        assert_eq!(texts(&git, &clean), [None, Some("hello\n".into())]);
+        std::fs::write(dir.join(path), "index\n").unwrap();
+        git.stage(&[path.into()]).unwrap();
+        std::fs::write(dir.join(path), "work\r\n中文").unwrap();
+        let status = git.status().unwrap();
+        assert_eq!(texts(&git, &Comparison::work(path, status.first(), true)), [Some("hello\n".into()), Some("index\n".into())]);
+        let work = Comparison::work(path, status.first(), false);
+        assert_eq!(texts(&git, &work), [Some("index\n".into()), Some("work\r\n中文".into())]);
+        std::fs::remove_file(dir.join(path)).unwrap();
+        assert!(work.read(&git).is_err());
+        let deleted = Comparison::work(path, git.status().unwrap().first(), false);
+        assert_eq!(texts(&git, &deleted), [Some("index\n".into()), None]);
+    }
+
+    #[test]
+    fn snapshots_untracked_empty_binary_and_unborn_index() {
+        let dir = scratch_repo("unborn");
+        let git = Git::open(&dir).unwrap();
+        git.cmd(&["checkout", "--orphan", "new-root"]).unwrap();
+        let path = "empty.txt";
+        std::fs::write(dir.join(path), "").unwrap();
+        let pair = || {
+            let entries = git.status().unwrap();
+            Comparison::work(path, entries.iter().find(|e| e.path == path), false)
+        };
+        assert!(!pair().preview());
+        assert_eq!(texts(&git, &pair()), [None, Some(String::new())]);
+        git.stage(&[path.into()]).unwrap();
+        assert!(matches!(pair().versions[1], Version::Index));
+        assert_eq!(texts(&git, &pair()), [None, Some(String::new())]);
+        std::fs::write(dir.join(path), [0, 1, 2]).unwrap();
+        assert!(matches!(pair().read(&git).unwrap()[1], Snapshot::Binary));
+    }
+
+    #[test]
+    fn snapshots_compare_merge_against_first_parent_only() {
+        let dir = scratch_repo("first_parent");
+        let git = Git::open(&dir).unwrap();
+        git.cmd(&["checkout", "-qb", "side"]).unwrap();
+        std::fs::write(dir.join("keep.txt"), "side").unwrap();
+        git.commit("side", &["keep.txt".into()]).unwrap();
+        git.checkout("master").unwrap();
+        std::fs::write(dir.join("main.txt"), "main").unwrap();
+        git.commit("main", &["main.txt".into()]).unwrap();
+        git.cmd(&["merge", "--no-edit", "side"]).unwrap();
+        let info = git.commit_info("HEAD").unwrap();
+        assert_eq!(info.parents.len(), 2);
+        let files = git.commit_files(&info).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(texts(&git, &Comparison::commit(&info, &files[0])), [Some("hello\n".into()), Some("side".into())]);
     }
 
     #[test]
@@ -607,8 +1045,8 @@ mod tests {
         std::fs::write(dir.join("keep.txt"), "hello\nchanged\n").unwrap();
         let git = Git::open(&dir).unwrap();
 
-        let diff = git.diff_file("keep.txt", false).unwrap();
-        assert!(diff.contains("+changed"), "{diff}");
+        let pair = Comparison::work("keep.txt", git.status().unwrap().first(), false);
+        assert_eq!(texts(&git, &pair), [Some("hello\n".into()), Some("hello\nchanged\n".into())]);
 
         git.commit("second", &["keep.txt".into()]).unwrap();
         let log = git.log(10).unwrap();
@@ -624,6 +1062,168 @@ mod tests {
     }
 
     #[test]
+    fn branch_tips_lists_local_and_remote_without_head() {
+        let dir = scratch_repo("tips");
+        let git = Git::open(&dir).unwrap();
+        git.create_branch_at("feature/x", "master").unwrap();
+        let tips = git.branch_tips().unwrap();
+        assert!(tips.iter().any(|(n, _)| n == "master"), "{tips:?}");
+        assert!(tips.iter().any(|(n, _)| n == "feature/x"), "{tips:?}");
+        // 每个分支都应带完整 40 位哈希
+        assert!(tips.iter().all(|(_, h)| h.len() == 40), "{tips:?}");
+
+        // 远程分支也列出，但 origin/HEAD 这种符号引用要跳过
+        let bare = std::env::temp_dir().join(format!("git_tool_test_tips_bare_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&bare);
+        std::fs::create_dir_all(&bare).unwrap();
+        let run = |args: &[&str]| {
+            let st = Command::new("git").arg("-C").arg(&bare).args(args).status().unwrap();
+            assert!(st.success(), "git {:?} failed", args);
+        };
+        run(&["init", "-q", "--bare"]);
+        run(&["symbolic-ref", "HEAD", "refs/heads/master"]);
+        git.add_remote("origin", bare.to_str().unwrap()).unwrap();
+        git.push_branch("master").unwrap();
+        let tips = git.branch_tips().unwrap();
+        assert!(tips.iter().any(|(n, _)| n == "origin/master"), "{tips:?}");
+        assert!(tips.iter().all(|(n, _)| !n.ends_with("/HEAD")), "{tips:?}");
+    }
+
+    #[test]
+    fn structured_refs_head_local_remote_and_annotated_tag() {
+        let dir = scratch_repo("refs");
+        let git = Git::open(&dir).unwrap();
+        // 本地分支 feat + 附注标签 v1.0.0 都指向当前提交
+        let run = |args: &[&str]| {
+            let st = Command::new("git").arg("-C").arg(&dir).args(args).status().unwrap();
+            assert!(st.success(), "git {:?} failed", args);
+        };
+        run(&["branch", "feat"]);
+        run(&["tag", "-a", "v1.0.0", "-m", "release"]);
+        // 轻量标签指向根提交
+        run(&["tag", "v0.1"]);
+        let log = git.log(10).unwrap();
+        let head = &log[0];
+        let kinds: Vec<(RefKind, &str)> = head
+            .refs
+            .iter()
+            .map(|r| (r.kind, r.name.as_str()))
+            .collect();
+        assert!(kinds.contains(&(RefKind::Head, "HEAD")), "{kinds:?}");
+        assert!(kinds.contains(&(RefKind::LocalBranch, "master")), "{kinds:?}");
+        assert!(kinds.contains(&(RefKind::LocalBranch, "feat")), "{kinds:?}");
+        // 附注标签应解引用到提交（而不是 tag 对象），且排在分支之后
+        assert!(kinds.contains(&(RefKind::Tag, "v1.0.0")), "{kinds:?}");
+        let tag_pos = kinds.iter().position(|(k, _)| *k == RefKind::Tag).unwrap();
+        let head_pos = kinds.iter().position(|(k, _)| *k == RefKind::Head).unwrap();
+        assert_eq!(head_pos, 0, "HEAD 应排在最前: {kinds:?}");
+        assert!(tag_pos > 0);
+        // 轻量标签与附注标签都归属到同一提交
+        assert!(kinds.contains(&(RefKind::Tag, "v0.1")), "{kinds:?}");
+    }
+
+    #[test]
+    fn log_all_branches_includes_unmerged_branch_commits() {
+        let dir = scratch_repo("allbranches");
+        let git = Git::open(&dir).unwrap();
+        git.create_branch_at("feature", "master").unwrap();
+        git.checkout("feature").unwrap();
+        std::fs::write(dir.join("f.txt"), "f\n").unwrap();
+        git.commit("feature only", &["f.txt".into()]).unwrap();
+        git.checkout("master").unwrap();
+        std::fs::write(dir.join("m.txt"), "m\n").unwrap();
+        git.commit("master only", &["m.txt".into()]).unwrap();
+
+        // HEAD（master）只有 2 条，看不到 feature 的提交
+        let head_log = git.log(10).unwrap();
+        assert_eq!(head_log.len(), 2, "{:?}", head_log.iter().map(|c| &c.subject).collect::<Vec<_>>());
+        // 所有分支：3 条，且同一提交只出现一次，子提交在父提交之前
+        let all = git.log_all_branches(0, 100).unwrap();
+        let subjects: Vec<&str> = all.iter().map(|c| c.subject.as_str()).collect();
+        assert_eq!(all.len(), 3, "{subjects:?}");
+        assert!(subjects.contains(&"feature only") && subjects.contains(&"master only"));
+        let root_pos = subjects.iter().position(|s| *s == "first commit").unwrap();
+        let f_pos = subjects.iter().position(|s| *s == "feature only").unwrap();
+        let m_pos = subjects.iter().position(|s| *s == "master only").unwrap();
+        assert!(root_pos > f_pos && root_pos > m_pos, "{subjects:?}");
+
+        // 分批加载：skip/limit 能取到剩余提交
+        let page1 = git.log_all_branches(0, 2).unwrap();
+        let page2 = git.log_all_branches(2, 2).unwrap();
+        assert_eq!(page1.len(), 2);
+        assert_eq!(page2.len(), 1);
+        assert_ne!(page1[0].hash, page2[0].hash);
+    }
+
+    #[test]
+    fn log_for_refs_returns_union_of_selected_branches() {
+        let dir = scratch_repo("forrefs");
+        let git = Git::open(&dir).unwrap();
+        git.create_branch_at("feature", "master").unwrap();
+        git.checkout("feature").unwrap();
+        std::fs::write(dir.join("f.txt"), "f\n").unwrap();
+        git.commit("feature only", &["f.txt".into()]).unwrap();
+        git.checkout("master").unwrap();
+
+        let feat = git.log_for_refs(&["feature".into()], 0, 100).unwrap();
+        assert_eq!(feat.len(), 2);
+        assert_eq!(feat[0].subject, "feature only");
+        let master = git.log_for_refs(&["master".into()], 0, 100).unwrap();
+        assert_eq!(master.len(), 1);
+        assert_eq!(master[0].subject, "first commit");
+        // 多选取并集并去重
+        let both = git
+            .log_for_refs(&["feature".into(), "master".into()], 0, 100)
+            .unwrap();
+        assert_eq!(both.len(), 2, "根提交只出现一次");
+        // HEAD（游离或当前分支）也能作为 revision
+        let head = git.log_for_refs(&["HEAD".into()], 0, 100).unwrap();
+        assert_eq!(head.len(), 1);
+    }
+
+    #[test]
+    fn detached_head_gets_head_label() {
+        let dir = scratch_repo("detached");
+        let git = Git::open(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        git.commit("second", &["a.txt".into()]).unwrap();
+        let head_hash = git.log(1).unwrap()[0].hash.clone();
+        let run = |args: &[&str]| {
+            let st = Command::new("git").arg("-C").arg(&dir).args(args).status().unwrap();
+            assert!(st.success(), "git {:?} failed", args);
+        };
+        run(&["checkout", "--detach", "HEAD~1"]);
+        let all = git.log_all_branches(0, 100).unwrap();
+        // 游离 HEAD 所在提交（根提交）带 HEAD 标签，但不是任何本地分支
+        let head_now = all.iter().find(|c| c.refs.iter().any(|r| r.kind == RefKind::Head)).unwrap();
+        assert_ne!(head_now.hash, head_hash);
+        assert!(!head_now.refs.iter().any(|r| r.kind == RefKind::LocalBranch));
+        // 原先的 HEAD 提交（master 末端）不再带 HEAD 标签
+        let old_head = all.iter().find(|c| c.hash == head_hash).unwrap();
+        assert!(!old_head.refs.iter().any(|r| r.kind == RefKind::Head));
+        assert!(old_head.refs.iter().any(|r| r.kind == RefKind::LocalBranch && r.name == "master"));
+    }
+
+    #[test]
+    fn log_parses_timestamp_and_changed_files() {
+        let dir = scratch_repo("logfiles");
+        let git = Git::open(&dir).unwrap();
+        // 改一个带空格的文件名 + 新增一个中文路径
+        std::fs::write(dir.join("keep.txt"), "changed\n").unwrap();
+        std::fs::write(dir.join("中文 文件.txt"), "x\n").unwrap();
+        git.commit("with files", &["keep.txt".into(), "中文 文件.txt".into()]).unwrap();
+
+        let log = git.log(10).unwrap();
+        assert_eq!(log.len(), 2);
+        let c = &log[0];
+        assert!(c.timestamp > 0, "timestamp={}", c.timestamp);
+        assert!(c.files.contains(&"keep.txt".to_string()), "{:?}", c.files);
+        assert!(c.files.contains(&"中文 文件.txt".to_string()), "{:?}", c.files);
+        // 根提交：包含初始化时提交的两个文件
+        assert!(log[1].files.iter().any(|p| p == "sub dir/中文 名.txt"), "{:?}", log[1].files);
+    }
+
+    #[test]
     fn commit_detail_root_and_regular() {
         let dir = scratch_repo("detail");
         let git = Git::open(&dir).unwrap();
@@ -633,7 +1233,8 @@ mod tests {
         let info = git.commit_info(&root.hash).unwrap();
         assert_eq!(info.message, "first commit");
         assert!(info.parents.is_empty());
-        let files = git.commit_files(&root.hash).unwrap();
+        let files = git.commit_files(&info).unwrap();
+        assert_eq!(texts(&git, &Comparison::commit(&info, &files[0])), [None, Some("hello\n".into())]);
         let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
         assert!(paths.contains(&"keep.txt"), "{files:?}");
         assert!(paths.contains(&"sub dir/中文 名.txt"), "{files:?}");
@@ -645,11 +1246,11 @@ mod tests {
         let second = &log[0];
         let info2 = git.commit_info(&second.hash).unwrap();
         assert_eq!(info2.parents, vec![root.hash.clone()]);
-        let files2 = git.commit_files(&second.hash).unwrap();
+        let files2 = git.commit_files(&info2).unwrap();
         assert_eq!(files2.len(), 1);
         assert_eq!((files2[0].path.as_str(), files2[0].status), ("keep.txt", 'M'));
-        let diff = git.commit_file_diff(&second.hash, "keep.txt").unwrap();
-        assert!(diff.contains("+more"), "{diff}");
+        let pair = Comparison::commit(&info2, &files2[0]);
+        assert_eq!(texts(&git, &pair), [Some("hello\n".into()), Some("hello\nmore\n".into())]);
     }
 
     #[test]
@@ -799,8 +1400,10 @@ mod tests {
         std::fs::write(dir.join("keep.txt"), "topic change\n").unwrap();
         git.commit("topic change", &["keep.txt".into()]).unwrap();
         git.checkout("master").unwrap();
-        let diff = git.diff_with_worktree("topic").unwrap();
-        assert!(diff.contains("topic change"), "{diff}");
+        let (hash, files) = git.branch_files("topic").unwrap();
+        assert_eq!(files.len(), 1);
+        let pair = Comparison::branch("topic", &hash, &files[0]);
+        assert_eq!(texts(&git, &pair), [Some("topic change\n".into()), Some("hello\n".into())]);
 
         // 重命名
         git.rename_branch("topic", "topic2").unwrap();
@@ -836,5 +1439,67 @@ mod tests {
         git.push_branch("master").unwrap();
         // 当前分支 update = pull
         git.update_branch("master", true).unwrap();
+    }
+
+    #[test]
+    fn push_non_current_branch_uses_explicit_ref() {
+        let src = scratch_repo("pushnc");
+        let bare = std::env::temp_dir().join(format!("git_tool_test_bare3_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&bare);
+        std::fs::create_dir_all(&bare).unwrap();
+        let run = |cwd: &Path, args: &[&str]| {
+            let st = Command::new("git").arg("-C").arg(cwd).args(args).status().unwrap();
+            assert!(st.success(), "git {:?} failed", args);
+        };
+        run(&bare, &["init", "-q", "--bare"]);
+        run(&src, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        let git = Git::open(&src).unwrap();
+        git.push_branch("master").unwrap();
+
+        // 建一个非当前分支并提交
+        git.create_branch_at("topic", "master").unwrap();
+        run(&src, &["checkout", "-q", "topic"]);
+        std::fs::write(src.join("t.txt"), "t\n").unwrap();
+        git.commit("topic work", &["t.txt".into()]).unwrap();
+        run(&src, &["checkout", "-q", "master"]);
+
+        // 推送非当前分支：不应报 "src refspec 'topic' does not match any"
+        git.push_branch("topic").unwrap();
+        // 裸仓库里应出现 topic 分支
+        let out = Command::new("git").arg("-C").arg(&bare).args(["branch", "--list"]).output().unwrap();
+        let txt = String::from_utf8_lossy(&out.stdout);
+        assert!(txt.contains("topic"), "{txt}");
+    }
+
+    #[test]
+    fn remote_add_edit_rename_remove() {
+        let dir = scratch_repo("remoteops");
+        let git = Git::open(&dir).unwrap();
+        assert!(git.remotes().unwrap().is_empty());
+
+        git.add_remote("origin", "https://example.com/a.git").unwrap();
+        git.add_remote("upstream", "https://example.com/b.git").unwrap();
+        let rs = git.remotes().unwrap();
+        assert_eq!(rs.len(), 2);
+        assert!(rs.contains(&("origin".to_string(), "https://example.com/a.git".to_string())));
+        assert!(rs.contains(&("upstream".to_string(), "https://example.com/b.git".to_string())));
+
+        // 改地址
+        git.set_remote_url("origin", "https://example.com/c.git").unwrap();
+        let rs = git.remotes().unwrap();
+        assert!(rs.contains(&("origin".to_string(), "https://example.com/c.git".to_string())));
+
+        // 重命名 + 改地址
+        git.rename_remote("upstream", "up").unwrap();
+        git.set_remote_url("up", "https://example.com/d.git").unwrap();
+        let rs = git.remotes().unwrap();
+        assert!(rs.contains(&("up".to_string(), "https://example.com/d.git".to_string())));
+        assert!(!rs.iter().any(|(n, _)| n == "upstream"));
+
+        // 移除
+        git.remove_remote("up").unwrap();
+        let rs = git.remotes().unwrap();
+        assert_eq!(rs.len(), 1);
+        assert_eq!(rs[0].0, "origin");
     }
 }
