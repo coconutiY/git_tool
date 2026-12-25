@@ -1,7 +1,7 @@
 use crate::diff;
 use crate::git::{
     BlockAction, Comparison, Commit, CommitFile, CommitInfo, ConflictContent, Git, HunkError, HunkRequest,
-    MergeMode, OpKind, ResetMode, ResolveChoice, StatusEntry, apply_hunks,
+    MergeMode, OpKind, ResetMode, ResolveChoice, StashEntry, StatusEntry, apply_hunks,
 };
 use crate::ide;
 use crate::graph::GraphRow;
@@ -111,6 +111,8 @@ struct RefreshSnapshot {
     conflict_content: Option<ConflictContent>,
     /// 全量作者与改动路径（筛选下拉候选，不受分页 500 条限制）
     filter_meta: (Vec<String>, Vec<String>),
+    /// stash 列表（stash 管理窗口展示）
+    stash_list: Vec<StashEntry>,
 }
 
 /// 「管理远程」窗口里的编辑状态
@@ -438,6 +440,15 @@ pub struct App {
     exit_conflict_after_refresh: bool,
     merge_dialog: Option<MergeDialog>,
     rebase_dialog: Option<RebaseDialog>,
+    /// stash 管理窗口
+    stash_open: bool,
+    stash_list: Vec<StashEntry>,
+    stash_message: String,
+    stash_include_untracked: bool,
+    /// 待确认删除的 stash 下标
+    confirm_stash_drop: Option<usize>,
+    /// 正在查看差异的 stash 下标（`stash@{n}`）
+    stash_diff: Option<usize>,
 }
 
 /// 主密码输入场景
@@ -532,6 +543,12 @@ impl Default for App {
             exit_conflict_after_refresh: false,
             merge_dialog: None,
             rebase_dialog: None,
+            stash_open: false,
+            stash_list: Vec::new(),
+            stash_message: String::new(),
+            stash_include_untracked: false,
+            confirm_stash_drop: None,
+            stash_diff: None,
             filter_authors: Vec::new(),
             filter_files: Vec::new(),
         }
@@ -979,6 +996,8 @@ impl App {
                 self.confirm_discard_file = None;
                 self.merge_dialog = None;
                 self.rebase_dialog = None;
+                self.stash_open = false;
+                self.stash_list.clear();
                 self.start_watcher();
                 self.refresh();
                 self.persist_settings();
@@ -1025,6 +1044,7 @@ impl App {
             let branch_files = branch_view.as_deref().map(|name| git.branch_files(name));
             let conflict_content = conflict_path.as_deref().map(|p| git.conflict_content(p).unwrap_or_default());
             let filter_meta = git.filter_meta(&revs_for_filter).unwrap_or_default();
+            let stash_list = git.stash_list().unwrap_or_default();
             let _ = tx.send(RefreshSnapshot {
                 status,
                 commits,
@@ -1036,6 +1056,7 @@ impl App {
                 branch_files,
                 conflict_content,
                 filter_meta,
+                stash_list,
             });
         });
         self.refresh_rx = Some((seq, rx));
@@ -1105,6 +1126,7 @@ impl App {
         self.op_in_progress = snapshot.op_in_progress;
         self.filter_authors = snapshot.filter_meta.0;
         self.filter_files = snapshot.filter_meta.1;
+        self.stash_list = snapshot.stash_list;
         // 文件树 = 跟踪文件 + 未跟踪文件
         let mut files = snapshot.ls_files;
         for e in &self.status {
@@ -1582,6 +1604,64 @@ impl App {
         }
         self.exit_conflict_after_refresh = true;
         self.refresh();
+    }
+
+    /// 刷新 stash 列表（stash 操作后立即更新窗口内容）
+    fn reload_stash_list(&mut self) {
+        if let Some(git) = &self.git {
+            self.stash_list = git.stash_list().unwrap_or_default();
+        }
+    }
+
+    fn stash_push(&mut self) {
+        let Some(git) = &self.git else { return };
+        let msg = self.stash_message.trim().to_string();
+        let include = self.stash_include_untracked;
+        match git.stash_push((!msg.is_empty()).then_some(msg.as_str()), include) {
+            Ok(()) => {
+                self.stash_message.clear();
+                self.log_info(t!(StashPushed));
+                self.reload_stash_list();
+                self.refresh();
+            }
+            Err(e) => self.log_error(tr!(StashPushFailed, e)),
+        }
+    }
+
+    fn stash_apply_or_pop(&mut self, index: usize, pop: bool) {
+        let Some(git) = &self.git else { return };
+        let res = if pop { git.stash_pop(index) } else { git.stash_apply(index) };
+        match res {
+            Ok(()) => {
+                let name = format!("stash@{{{index}}}");
+                if pop {
+                    self.log_info(tr!(StashPopped, name));
+                } else {
+                    self.log_info(tr!(StashApplied, name));
+                }
+                self.reload_stash_list();
+                self.refresh();
+            }
+            Err(e) => {
+                if pop {
+                    self.log_error(tr!(StashPopFailed, e));
+                } else {
+                    self.log_error(tr!(StashApplyFailed, e));
+                }
+            }
+        }
+    }
+
+    fn stash_drop(&mut self, index: usize) {
+        let Some(git) = &self.git else { return };
+        match git.stash_drop(index) {
+            Ok(()) => {
+                self.log_info(tr!(StashDropped, format!("stash@{{{index}}}")));
+                self.reload_stash_list();
+                self.refresh();
+            }
+            Err(e) => self.log_error(tr!(OperationFailed, e)),
+        }
     }
 }
 
@@ -3586,6 +3666,14 @@ impl eframe::App for App {
                 {
                     self.open_compare_dialog(None, None);
                 }
+                if ui
+                    .button(tr!(StashPush, icon::GIT_COMMIT))
+                    .on_hover_text(t!(StashTitle))
+                    .clicked()
+                {
+                    self.stash_open = true;
+                    self.reload_stash_list();
+                }
                 let before = self.auto_refresh;
                 ui.checkbox(&mut self.auto_refresh, t!(AutoRefresh));
                 if before != self.auto_refresh {
@@ -4968,6 +5056,147 @@ impl eframe::App for App {
                 self.do_rebase(target);
             } else if !cancelled {
                 self.rebase_dialog = Some(dlg);
+            }
+        }
+
+        // 删除 stash 确认
+        if let Some(index) = self.confirm_stash_drop.take() {
+            let mut confirmed = false;
+            let mut cancelled = false;
+            let name = format!("stash@{{{index}}}");
+            let modal = ui::dialog_modal(egui::Id::new("dlg_stash_drop"), &pal).show(ui.ctx(), |ui| {
+                ui.set_min_width(400.0);
+                ui::dialog_header(ui, icon::WARNING, pal.diff_del, t!(StashConfirmDropTitle), &pal);
+                ui.label(egui::RichText::new(tr!(StashConfirmDropBody, name)).color(pal.text));
+                ui::dialog_footer(ui, |ui| {
+                    if ui.add(ui::secondary_button(t!(Cancel), &pal)).clicked() {
+                        cancelled = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(ui::danger_button(t!(StashDrop), &pal)).clicked() {
+                            confirmed = true;
+                        }
+                    });
+                });
+            });
+            if modal.should_close() && !confirmed {
+                cancelled = true;
+            }
+            if confirmed {
+                self.stash_drop(index);
+            } else if !cancelled {
+                self.confirm_stash_drop = Some(index);
+            }
+        }
+
+        // Stash 管理窗口
+        if self.stash_open {
+            let mut open = self.stash_open;
+            let frame = ui::dialog_frame(&pal).inner_margin(egui::Margin::symmetric(14, 10));
+            let mut action: Option<(usize, u8)> = None; // (index, 0=apply 1=pop 2=drop 3=diff)
+            egui::Window::new(ui::window_title(icon::GIT_COMMIT, t!(StashTitle), &pal))
+                .id(egui::Id::new("stash_manager"))
+                .open(&mut open)
+                .frame(frame)
+                .default_size([560.0, 360.0])
+                .resizable(true)
+                .collapsible(false)
+                .show(ui.ctx(), |ui| {
+                    ui::card_frame(&pal).show(ui, |ui| {
+                        ui::card_title(ui, t!(StashPush), &pal);
+                        ui::form_row(ui, t!(StashPushLabel), &pal, |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.stash_message)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text(t!(StashPushHint)),
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.stash_include_untracked, t!(StashIncludeUntracked));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.add(ui::primary_button(t!(StashPush), &pal)).clicked() {
+                                    self.stash_push();
+                                }
+                            });
+                        });
+                    });
+                    ui.add_space(6.0);
+                    if self.stash_list.is_empty() {
+                        ui.weak(t!(StashEmpty));
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_salt("stash_list_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for s in &self.stash_list {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(&s.name)
+                                                .monospace()
+                                                .small()
+                                                .color(pal.accent_blue),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&s.message).color(pal.text),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(&s.time).small().color(pal.muted),
+                                        );
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if ui.small_button(t!(StashDrop)).clicked() {
+                                                action = Some((s.index, 2));
+                                            }
+                                            if ui.small_button(t!(StashPop)).clicked() {
+                                                action = Some((s.index, 1));
+                                            }
+                                            if ui.small_button(t!(StashApply)).clicked() {
+                                                action = Some((s.index, 0));
+                                            }
+                                            if ui.small_button(t!(MenuViewCommit)).clicked() {
+                                                action = Some((s.index, 3));
+                                            }
+                                        });
+                                    });
+                                    ui.separator();
+                                }
+                            });
+                    }
+                });
+            self.stash_open = open;
+            if let Some((index, kind)) = action {
+                match kind {
+                    0 => self.stash_apply_or_pop(index, false),
+                    1 => self.stash_apply_or_pop(index, true),
+                    2 => self.confirm_stash_drop = Some(index),
+                    3 => {
+                        self.stash_diff = Some(index);
+                        self.stash_open = false;
+                        self.open_between(
+                            DiffRev {
+                                name: format!("stash@{{{index}}}~1"),
+                                hash: self
+                                    .git
+                                    .as_ref()
+                                    .and_then(|g| g.resolve_commit(&format!("stash@{{{index}}}^1")).ok())
+                                    .unwrap_or_default(),
+                            },
+                            DiffRev {
+                                name: format!("stash@{{{index}}}"),
+                                hash: self
+                                    .git
+                                    .as_ref()
+                                    .and_then(|g| g.resolve_commit(&format!("stash@{{{index}}}")).ok())
+                                    .unwrap_or_default(),
+                            },
+                            None,
+                        );
+                    }
+                    _ => {}
+                }
             }
         }
 

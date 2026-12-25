@@ -66,6 +66,18 @@ pub struct ConflictContent {
     pub ours: Option<String>,
     pub theirs: Option<String>,
 }
+/// 一个 stash 记录（`git stash list` 的一行）
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StashEntry {
+    /// `stash@{index}` 中的下标，0 为最新
+    pub index: usize,
+    /// 完整引用名 `stash@{0}`
+    pub name: String,
+    /// `%gs` 说明，例如 `WIP on master: ...`
+    pub message: String,
+    /// 相对时间（`%cr`）
+    pub time: String,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MergeMode {
@@ -1084,6 +1096,52 @@ impl Git {
         self.cmd_raw(&["rev-parse", "--verify", "-q", "HEAD"])
             .map(|(ok, _, _)| ok)
             .unwrap_or(false)
+    }
+
+    // ── Stash ──
+
+    /// 把当前工作区与暂存区的修改存入 stash（可附带说明与未跟踪文件）
+    pub fn stash_push(&self, message: Option<&str>, include_untracked: bool) -> Result<(), String> {
+        let mut args = vec!["stash", "push"];
+        if include_untracked {
+            args.push("--include-untracked");
+        }
+        if let Some(m) = message.map(str::trim).filter(|m| !m.is_empty()) {
+            args.push("-m");
+            args.push(m);
+        }
+        self.cmd(&args).map(|_| ())
+    }
+
+    /// 列出全部 stash（最新在前）
+    pub fn stash_list(&self) -> Result<Vec<StashEntry>, String> {
+        let raw = self.cmd(&["stash", "list", "--format=%gd%x1f%gs%x1f%cr"])?;
+        let mut out = Vec::new();
+        for (i, line) in raw.lines().enumerate() {
+            let parts: Vec<&str> = line.split('\x1f').collect();
+            if parts.len() < 3 {
+                continue;
+            }
+            out.push(StashEntry {
+                index: i,
+                name: parts[0].to_string(),
+                message: parts[1].to_string(),
+                time: parts[2].to_string(),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn stash_apply(&self, index: usize) -> Result<(), String> {
+        self.cmd(&["stash", "apply", &format!("stash@{{{index}}}")]).map(|_| ())
+    }
+
+    pub fn stash_pop(&self, index: usize) -> Result<(), String> {
+        self.cmd(&["stash", "pop", &format!("stash@{{{index}}}")]).map(|_| ())
+    }
+
+    pub fn stash_drop(&self, index: usize) -> Result<(), String> {
+        self.cmd(&["stash", "drop", &format!("stash@{{{index}}}")]).map(|_| ())
     }
 
     /// 旧的默认合并（保留给测试/兼容）
@@ -2301,5 +2359,36 @@ mod tests {
         assert!(git.op_in_progress().is_none());
         assert_eq!(std::fs::read_to_string(dir.join("keep.txt")).unwrap(), "FEATURE\n");
         assert_eq!(git.branches().unwrap().1, "feature");
+    }
+
+    #[test]
+    fn stash_push_list_apply_pop_and_drop() {
+        let dir = scratch_repo("stash");
+        let git = Git::open(&dir).unwrap();
+        std::fs::write(dir.join("keep.txt"), "changed\n").unwrap();
+        std::fs::write(dir.join("new.txt"), "untracked\n").unwrap();
+        git.stash_push(Some("my stash"), true).unwrap();
+        assert!(git.status().unwrap().is_empty(), "{:?}", git.status());
+        let list = git.stash_list().unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(list[0].message.contains("my stash"), "{:?}", list);
+
+        // apply：工作区恢复改动，stash 仍在
+        git.stash_apply(0).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("keep.txt")).unwrap(), "changed\n");
+        assert_eq!(git.stash_list().unwrap().len(), 1);
+
+        // drop：清理 stash 后重新暂存再 pop
+        git.stash_drop(0).unwrap();
+        assert!(git.stash_list().unwrap().is_empty());
+        // 重新暂存并 pop，stash 被移除且工作区恢复
+        git.cmd(&["checkout", "--", "keep.txt"]).unwrap();
+        let _ = std::fs::remove_file(dir.join("new.txt"));
+        std::fs::write(dir.join("keep.txt"), "again\n").unwrap();
+        git.stash_push(None, false).unwrap();
+        assert_eq!(git.stash_list().unwrap().len(), 1);
+        git.stash_pop(0).unwrap();
+        assert!(git.stash_list().unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(dir.join("keep.txt")).unwrap(), "again\n");
     }
 }
