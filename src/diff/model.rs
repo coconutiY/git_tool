@@ -201,4 +201,23 @@ mod tests {
         assert!(file.line(0)[window].len() < 2048);
         assert!(x <= 99_900 && x > 99_500);
     }
+
+    #[test]
+    fn rebuild_from_cached_raw_matches_fresh_build_for_ignore_space() {
+        // 同一份原文分别以原文/脱敏展示按两种忽略空白设置重建，结果应与直接构建一致
+        let left = "a = 1;\nb = 2;\n";
+        let right = "a=1;\nb = 22;\n";
+        let raw = [Snapshot::Text(left.into()), Snapshot::Text(right.into())];
+        for ignore in [false, true] {
+            let fresh = Document::build([Snapshot::Text(left.into()), Snapshot::Text(right.into())], false, ignore);
+            let display = raw.clone().map(|s| match s {
+                Snapshot::Text(t) => Snapshot::Text(crate::git::redact_text(&t)),
+                other => other,
+            });
+            let rebuilt = Document::build_with_raw(display, raw.clone(), false, ignore);
+            assert_eq!(rebuilt.changes, fresh.changes, "ignore={ignore}");
+            assert_eq!(rebuilt.blocks.len(), fresh.blocks.len(), "ignore={ignore}");
+            assert_eq!(rebuilt.raw, raw);
+        }
+    }
 }

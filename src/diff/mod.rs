@@ -41,6 +41,12 @@ enum Update {
     Failed(String),
 }
 
+/// 「忽略空白」切换后基于缓存原文重建的结果；`seq` 用于丢弃已被后续切换取代的重建任务。
+struct RebuildUpdate {
+    seq: u64,
+    doc: Arc<Document>,
+}
+
 struct Session {
     request: Comparison,
     rx: mpsc::Receiver<Update>,
@@ -49,6 +55,9 @@ struct Session {
     syntax: [Highlight; 2],
     failed: bool,
     screen: Screen,
+    /// 忽略空白重建通道（与主通道分离，避免覆盖主加载线程尚未送出的 Styled 更新）
+    rebuild_rx: Option<mpsc::Receiver<RebuildUpdate>>,
+    rebuild_seq: u64,
 }
 
 impl Session {
@@ -85,7 +94,39 @@ impl Session {
             });
             if tx.send(Update::Styled(syntax)).is_ok() { ctx.request_repaint(); }
         });
-        Self { request, rx, _lifetime: lifetime, doc: None, syntax: Default::default(), failed: false, screen: Screen::default() }
+        Self {
+            request,
+            rx,
+            _lifetime: lifetime,
+            doc: None,
+            syntax: Default::default(),
+            failed: false,
+            screen: Screen::default(),
+            rebuild_rx: None,
+            rebuild_seq: 0,
+        }
+    }
+
+    /// 只切换「忽略空白」：用已缓存的原文在后台重建差异模型，不重新读取文件、不重新做语法高亮。
+    fn rebuild_with_ignore(&mut self, ctx: &egui::Context, ignore: bool) {
+        let Some(doc) = &self.doc else { return };
+        let raw = doc.raw.clone();
+        let display = raw.clone().map(|snapshot| match snapshot {
+            Snapshot::Text(text) => Snapshot::Text(redact_text(&text)),
+            other => other,
+        });
+        let preview = self.request.preview();
+        self.rebuild_seq = self.rebuild_seq.wrapping_add(1);
+        let seq = self.rebuild_seq;
+        let (tx, rx) = mpsc::channel();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let doc = Arc::new(Document::build_with_raw(display, raw, preview, ignore));
+            if tx.send(RebuildUpdate { seq, doc }).is_ok() {
+                ctx2.request_repaint();
+            }
+        });
+        self.rebuild_rx = Some(rx);
     }
 
     fn poll(&mut self, options: &Options) -> Option<String> {
@@ -103,7 +144,36 @@ impl Session {
                 }
             }
         }
+        if let Some(rx) = &self.rebuild_rx {
+            // 重建线程只发送一次结果后结束；收到结果或通道断开都要清掉 rx，否则界面会一直停在重建中。
+            let mut done = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(update) => {
+                        if update.seq == self.rebuild_seq {
+                            let mode = if self.request.preview() { Mode::Unified } else { options.mode };
+                            self.screen.rebuild(&update.doc, mode, options.fold);
+                            self.doc = Some(update.doc);
+                            done = true;
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        done = true;
+                        break;
+                    }
+                }
+            }
+            if done {
+                self.rebuild_rx = None;
+            }
+        }
         None
+    }
+
+    /// 忽略空白切换后的后台重建是否还在进行（此时旧文档仍显示，但差异块写入要暂时禁用）
+    fn rebuilding(&self) -> bool {
+        self.rebuild_rx.is_some()
     }
 }
 
@@ -126,10 +196,12 @@ impl Viewer {
             return outcome;
         };
         let old_ignore = self.options.ignore_space;
+        let rebuilding = session.rebuilding();
         let screen = &mut session.screen;
         screen.toolbar(ui, doc, &session.request, &mut self.options, pal);
         if old_ignore != self.options.ignore_space {
-            self.invalidate();
+            // 只切换忽略空白：用已缓存原文在后台重建差异模型，不重新读取文件与语法高亮
+            session.rebuild_with_ignore(ui.ctx(), self.options.ignore_space);
             ui.ctx().request_repaint();
             return outcome;
         }
@@ -139,7 +211,10 @@ impl Viewer {
         } else if doc.files.iter().all(|f| f.len() == 0) {
             ui.weak(t!(DiffEmpty));
         } else {
-            let allow = session.request.work.is_some() && !self.options.ignore_space && !doc.changes.is_empty();
+            let allow = session.request.work.is_some()
+                && !self.options.ignore_space
+                && !rebuilding
+                && !doc.changes.is_empty();
             if screen.paint(ui, doc, &session.syntax, pal, &session.request, allow) {
                 self.options.fold = false;
                 screen.rebuild(doc, screen.layout.mode, false);
