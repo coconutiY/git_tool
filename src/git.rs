@@ -511,18 +511,37 @@ impl Git {
         Ok(map)
     }
 
+    /// 本地分支列表 + 当前分支名。一次 `for-each-ref` 同时取 `%(HEAD)` 与短名，
+    /// 不再额外调用 `rev-parse`。
     pub fn branches(&self) -> Result<(Vec<String>, String), String> {
-        let raw = self.cmd(&["branch", "--format=%(refname:short)"])?;
-        let list: Vec<String> = raw
-            .lines()
-            .filter(|l| !l.is_empty())
-            .map(|s| s.to_string())
-            .collect();
-        let current = self
-            .cmd(&["rev-parse", "--abbrev-ref", "HEAD"])
-            .unwrap_or_default()
-            .trim()
-            .to_string();
+        let raw = self.cmd(&[
+            "for-each-ref",
+            "--format=%(HEAD)%1f%(refname:short)",
+            "refs/heads",
+        ])?;
+        let mut list = Vec::new();
+        let mut current = String::new();
+        for line in raw.lines() {
+            let mut parts = line.split('\x1f');
+            let head_mark = parts.next().unwrap_or_default();
+            let name = parts.next().unwrap_or_default();
+            if name.is_empty() {
+                continue;
+            }
+            list.push(name.to_string());
+            // `%(HEAD)` 为 `*` 的分支就是当前 HEAD 指向的分支
+            if head_mark == "*" {
+                current = name.to_string();
+            }
+        }
+        // 游离 HEAD 时没有 `*` 标记，沿用 rev-parse 的 `HEAD` 表示；unborn 分支用 symbolic-ref 名称。
+        if current.is_empty() {
+            current = self
+                .cmd(&["symbolic-ref", "-q", "--short", "HEAD"])
+                .unwrap_or_else(|_| self.cmd(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default())
+                .trim()
+                .to_string();
+        }
         Ok((list, current))
     }
 
@@ -986,7 +1005,8 @@ impl Git {
             .unwrap_or(false)
     }
 
-    /// 冲突文件列表
+    /// 冲突文件列表（界面刷新已改为从 `status` 结果推导，此处保留给测试使用）
+    #[cfg(test)]
     pub fn conflicts(&self) -> Vec<String> {
         self.status()
             .map(|s| {

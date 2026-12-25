@@ -95,6 +95,22 @@ fn build_tree(files: &[String]) -> Vec<TreeNode> {
     out
 }
 
+/// 后台刷新采集到的仓库快照。`refresh()` 在后台线程里一次性跑完所有 git 子进程，
+/// 主线程只负责把结果写回 `App`，避免大仓库刷新时卡住界面。
+struct RefreshSnapshot {
+    status: Result<Vec<StatusEntry>, String>,
+    commits: Result<Vec<Commit>, String>,
+    branches: Result<(Vec<String>, String), String>,
+    remote_branches: Vec<String>,
+    remotes: Vec<(String, String)>,
+    op_in_progress: Option<OpKind>,
+    ls_files: Vec<String>,
+    /// 分支比较视图需要同时刷新文件列表（`View::Compare` 的 Branch 变体）
+    branch_files: Option<Result<(String, Vec<crate::git::CommitFile>), String>>,
+    /// 冲突解决视图需要重新读取当前文件的三方内容
+    conflict_content: Option<ConflictContent>,
+}
+
 /// 「管理远程」窗口里的编辑状态
 #[derive(Clone, Debug)]
 struct RemoteEdit {
@@ -385,6 +401,13 @@ pub struct App {
     confirm_discard: Option<(usize, HunkRequest)>,
     /// 等待确认的逐文件丢弃 / 删除：(是否删除未跟踪文件, 路径)
     confirm_discard_file: Option<(bool, String)>,
+    /// 后台刷新：(请求序号, 结果通道)。序号用于丢弃过期的刷新结果（切换仓库或有新请求时）。
+    refresh_rx: Option<(u64, Receiver<RefreshSnapshot>)>,
+    refresh_seq: u64,
+    /// 刷新进行中时只保留最新一次请求，等当前刷新结束再补跑
+    refresh_pending: bool,
+    /// `git_op` 之后需要在新状态到达时检查是否退出冲突视图
+    exit_conflict_after_refresh: bool,
 }
 
 /// 主密码输入场景
@@ -473,6 +496,10 @@ impl Default for App {
             ide_custom: None,
             confirm_discard: None,
             confirm_discard_file: None,
+            refresh_rx: None,
+            refresh_seq: 0,
+            refresh_pending: false,
+            exit_conflict_after_refresh: false,
         }
     }
 }
@@ -895,10 +922,27 @@ impl App {
     fn open_repo(&mut self, path: &str) {
         match Git::open(Path::new(path)) {
             Ok(git) => {
+                // 切换仓库：丢弃旧仓库还在进行的刷新结果，并让新刷新排在后面
+                self.refresh_seq = self.refresh_seq.wrapping_add(1);
+                self.refresh_rx = None;
+                self.refresh_pending = false;
+                // 清掉旧仓库的界面数据，避免后台刷新完成前显示另一个仓库的文件与提交
+                self.status.clear();
+                self.conflicts.clear();
+                self.commits.clear();
+                self.log_view.clear();
+                self.log_graph.clear();
+                self.branches.clear();
+                self.remote_branches.clear();
+                self.current_branch.clear();
+                self.file_tree.clear();
+                self.tree_paths.clear();
                 self.git = Some(git);
+                self.open_dir_input = path.to_string();
                 self.view = View::Log;
                 self.checked.clear();
                 self.confirm_reset = None;
+                self.confirm_discard_file = None;
                 self.start_watcher();
                 self.refresh();
                 self.persist_settings();
@@ -907,27 +951,105 @@ impl App {
         }
     }
 
+    /// 发起一次刷新：把全部 git 查询放到后台线程执行，结果回到主线程后再写回 `App`。
+    /// 刷新进行中再次请求时只记一个待办标记，当前刷新结束后补跑最新状态，
+    /// 并用请求序号丢弃旧结果（例如切换仓库后旧仓库的延迟结果）。
     fn refresh(&mut self) {
-        let Some(git) = &self.git else { return };
+        let Some(git) = self.git.clone() else { return };
+        if self.refresh_rx.is_some() {
+            self.refresh_pending = true;
+            return;
+        }
+        self.refresh_seq = self.refresh_seq.wrapping_add(1);
+        let seq = self.refresh_seq;
+        let revs = self.branch_filter_revs();
+        // 视图需要的信息在主线程先取出来传给后台，避免后台线程访问界面状态
+        let branch_view = match &self.view {
+            View::Compare { base: DiffBase::Branch { name, .. }, .. } => Some(name.clone()),
+            _ => None,
+        };
+        let conflict_path = match &self.view {
+            View::Conflict { selected: Some(p), .. } => Some(p.clone()),
+            _ => None,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let status = git.status();
+            let commits = if revs.is_empty() {
+                git.log_all_branches(0, LOG_PAGE_SIZE)
+            } else {
+                git.log_for_refs(&revs, 0, LOG_PAGE_SIZE)
+            };
+            let branches = git.branches();
+            let remote_branches = git.remote_branches().unwrap_or_default();
+            let remotes = git.remotes().unwrap_or_default();
+            let op_in_progress = git.op_in_progress();
+            let ls_files = git.ls_files().unwrap_or_default();
+            let branch_files = branch_view.as_deref().map(|name| git.branch_files(name));
+            let conflict_content = conflict_path.as_deref().map(|p| git.conflict_content(p).unwrap_or_default());
+            let _ = tx.send(RefreshSnapshot {
+                status,
+                commits,
+                branches,
+                remote_branches,
+                remotes,
+                op_in_progress,
+                ls_files,
+                branch_files,
+                conflict_content,
+            });
+        });
+        self.refresh_rx = Some((seq, rx));
+        self.egui_ctx.request_repaint();
+    }
+
+    /// 轮询后台刷新结果；未完成时请求稍后重绘。
+    fn poll_refresh(&mut self) {
+        let Some((seq, rx)) = &self.refresh_rx else { return };
+        let seq = *seq;
+        match rx.try_recv() {
+            Ok(snapshot) => {
+                self.refresh_rx = None;
+                if seq == self.refresh_seq {
+                    self.apply_refresh(snapshot);
+                }
+                if self.refresh_pending {
+                    self.refresh_pending = false;
+                    self.refresh();
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.egui_ctx.request_repaint_after(Duration::from_millis(30));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.refresh_rx = None;
+                if self.refresh_pending {
+                    self.refresh_pending = false;
+                    self.refresh();
+                }
+            }
+        }
+    }
+
+    /// 把后台采集到的快照写回界面状态（只在主线程调用）。
+    fn apply_refresh(&mut self, snapshot: RefreshSnapshot) {
         let mut errors: Vec<String> = Vec::new();
-        match git.status() {
+        match snapshot.status {
             Ok(s) => {
                 let paths: HashSet<&String> = s.iter().map(|e| &e.path).collect();
                 self.checked.retain(|p| paths.contains(p));
                 self.status = s;
-                self.conflicts = git.conflicts();
+                // 冲突文件直接从 status 结果推导，省掉再次启动 `git status` 的子进程
+                self.conflicts = self
+                    .status
+                    .iter()
+                    .filter(|e| e.index == 'U' || e.worktree == 'U')
+                    .map(|e| e.path.clone())
+                    .collect();
             }
             Err(e) => errors.push(tr!(StatusFailed, e)),
         }
-        // 默认加载所有本地分支 + 远程跟踪分支 + HEAD（含游离 HEAD），去重后按拓扑与时间排序；
-        // 首次加载一页，滚动到底部再继续加载。分支筛选激活时直接从 Git 取所选分支历史。
-        let revs = self.branch_filter_revs();
-        let log_res = if revs.is_empty() {
-            git.log_all_branches(0, LOG_PAGE_SIZE)
-        } else {
-            git.log_for_refs(&revs, 0, LOG_PAGE_SIZE)
-        };
-        match log_res {
+        match snapshot.commits {
             Ok(c) => {
                 self.log_loaded = c.len();
                 self.log_list.has_more = c.len() >= LOG_PAGE_SIZE;
@@ -935,15 +1057,15 @@ impl App {
             }
             Err(e) => errors.push(tr!(LogFailedNoCommit, e)),
         }
-        if let Ok((b, cur)) = git.branches() {
+        if let Ok((b, cur)) = snapshot.branches {
             self.branches = b;
             self.current_branch = cur;
         }
-        self.remote_branches = git.remote_branches().unwrap_or_default();
-        self.remotes = git.remotes().unwrap_or_default();
-        self.op_in_progress = git.op_in_progress();
+        self.remote_branches = snapshot.remote_branches;
+        self.remotes = snapshot.remotes;
+        self.op_in_progress = snapshot.op_in_progress;
         // 文件树 = 跟踪文件 + 未跟踪文件
-        let mut files = git.ls_files().unwrap_or_default();
+        let mut files = snapshot.ls_files;
         for e in &self.status {
             if !files.contains(&e.path) {
                 files.push(e.path.clone());
@@ -972,20 +1094,22 @@ impl App {
         // 刷新当前视图里可能过期的内容
         match &mut self.view {
             View::WorkDiff { .. } => self.diff.invalidate(),
-            View::Compare { base: DiffBase::Branch { name, hash }, files, selected } => {
+            View::Compare { base: DiffBase::Branch { hash, .. }, files, selected, .. } => {
                 self.diff.invalidate();
-                match git.branch_files(name) {
-                    Ok((rev, changed)) => {
+                match snapshot.branch_files {
+                    Some(Ok((rev, changed))) => {
                         *hash = rev;
-                        *selected = files.get(*selected)
+                        *selected = files
+                            .get(*selected)
                             .and_then(|old| changed.iter().position(|f| f.path == old.path))
                             .unwrap_or(0);
                         *files = changed;
                     }
-                    Err(e) => {
+                    Some(Err(e)) => {
                         errors.push(tr!(DiffFailed, e));
                         self.view = View::Log;
                     }
+                    None => {}
                 }
             }
             View::Compare { base: DiffBase::Commit(_) | DiffBase::Between { .. }, .. } => {}
@@ -994,16 +1118,25 @@ impl App {
                 let still_conflicted = selected.as_ref().is_some_and(|s| self.conflicts.contains(s));
                 if !still_conflicted {
                     *selected = None;
+                    *content = ConflictContent::default();
+                } else if let Some(c) = snapshot.conflict_content {
+                    *content = c;
                 }
-                *content = match selected {
-                    Some(p) => git.conflict_content(p).unwrap_or_default(),
-                    None => ConflictContent::default(),
-                };
             }
             View::Log => {}
         }
         for e in errors {
             self.log_error(e);
+        }
+        // 操作后如果冲突已清空且操作已结束，退出冲突视图（原来是直接检查，现在等新状态到达）
+        if self.exit_conflict_after_refresh {
+            self.exit_conflict_after_refresh = false;
+            if matches!(self.view, View::Conflict { .. })
+                && self.conflicts.is_empty()
+                && self.op_in_progress.is_none()
+            {
+                self.view = View::Log;
+            }
         }
         self.rebuild_filter_opts();
         self.apply_log_filter();
@@ -1037,31 +1170,6 @@ impl App {
         revs
     }
 
-    /// 按当前分支筛选从 Git 重新加载第一页日志（分支筛选直接取对应历史，不再过滤已加载记录）
-    fn reload_log_for_branches(&mut self) {
-        let Some(git) = self.git.clone() else { return };
-        let revs = self.branch_filter_revs();
-        let res = if revs.is_empty() {
-            git.log_all_branches(0, LOG_PAGE_SIZE)
-        } else {
-            git.log_for_refs(&revs, 0, LOG_PAGE_SIZE)
-        };
-        match res {
-            Ok(c) => {
-                self.log_loaded = c.len();
-                self.log_list.has_more = c.len() >= LOG_PAGE_SIZE;
-                self.commits = c;
-            }
-            Err(e) => {
-                self.log_error(tr!(LogFailed, e));
-                self.commits.clear();
-                self.log_loaded = 0;
-                self.log_list.has_more = false;
-            }
-        }
-        self.rebuild_filter_opts();
-        self.apply_log_filter();
-    }
 
     /// 滚动到底部时继续加载下一页
     fn load_more_log(&mut self) {
@@ -1360,14 +1468,9 @@ impl App {
             }
             Err(e) => self.log_error(tr!(OperationFailed, e)),
         }
+        // 刷新在后台执行，结果回来后由 `apply_refresh` 判断是否退出冲突视图。
+        self.exit_conflict_after_refresh = true;
         self.refresh();
-        // 操作后如果冲突已清空或操作已结束，退出冲突视图
-        if matches!(self.view, View::Conflict { .. })
-            && self.conflicts.is_empty()
-            && self.op_in_progress.is_none()
-        {
-            self.view = View::Log;
-        }
     }
 
     fn resolve_conflict(&mut self, choice: ResolveChoice) {
@@ -1597,7 +1700,8 @@ fn log_toolbar(ui: &mut egui::Ui, app: &mut App, pal: &Palette) -> bool {
         || prev_case != app.log_search.case_sensitive
     {
         if branch_changed {
-            app.reload_log_for_branches();
+            // 分支筛选变化后重新从 Git 取所选历史与筛选候选（在 refresh 的后台线程里完成）
+            should_refresh = true;
         } else {
             app.apply_log_filter();
         }
@@ -3303,6 +3407,7 @@ fn show_cred_manager(ctx: &egui::Context, app: &mut App, pal: &Palette) {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_fs_events();
+        self.poll_refresh();
         self.poll_task();
         let pal = self.palette();
 
@@ -5001,5 +5106,38 @@ mod tests {
         for kept in ["src", "docs", "mybuild"] {
             assert!(!is_ignored_dir_component(OsStr::new(kept)), "{kept}");
         }
+    }
+
+    #[test]
+    fn background_refresh_applies_latest_snapshot_only() {
+        let dir = crate::git::git_test_support::scratch_repo("bg_refresh");
+        let git = Git::open(&dir).unwrap();
+        let mut app = App::default();
+        app.egui_ctx = egui::Context::default();
+        app.git = Some(git);
+        // 发起后台刷新并轮询到结果
+        app.refresh();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.refresh_rx.is_some() && Instant::now() < deadline {
+            app.poll_refresh();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.refresh_rx.is_none(), "refresh should finish");
+        assert!(!app.commits.is_empty(), "commits loaded");
+        assert_eq!(app.current_branch, "master");
+        assert!(app.branches.iter().any(|b| b == "master"));
+        assert!(app.status.is_empty());
+
+        // 提交一笔新改动后再次刷新：不应残留旧数据，冲突列表保持为空
+        std::fs::write(dir.join("keep.txt"), "changed\n").unwrap();
+        app.refresh();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.refresh_rx.is_some() && Instant::now() < deadline {
+            app.poll_refresh();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.status.len(), 1);
+        assert!(app.conflicts.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
