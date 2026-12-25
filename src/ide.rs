@@ -47,7 +47,6 @@ pub struct Settings {
     /// 自定义命令模板，例如 `code --goto "{path}:{line}"`；为空表示未设置
     #[serde(default)]
     pub custom_command: Option<String>,
-    /// 当前可用的编辑器（检测结果 + 自定义命令），不写入磁盘
     /// 主题：true 为深色（默认），false 为浅色
     #[serde(default = "default_dark_theme")]
     pub dark_theme: bool,
@@ -60,6 +59,7 @@ pub struct Settings {
     /// 上次打开的仓库路径
     #[serde(default)]
     pub last_repo: Option<String>,
+    /// 当前可用的编辑器（检测结果 + 自定义命令），不写入磁盘
     #[serde(skip)]
     pub editors: Vec<Editor>,
 }
@@ -87,7 +87,6 @@ impl Default for Settings {
             editors: Vec::new(),
         }
     }
-
 }
 
 /// 默认设置文件位置（与凭证库同目录）。
@@ -146,7 +145,6 @@ impl Settings {
         });
         self.editors = detect(self.custom_command.as_deref());
         self
-
     }
 }
 
@@ -481,7 +479,6 @@ mod tests {
         settings.save_custom(&path, Some("no placeholder".into())).unwrap_err();
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
 
     #[test]
     fn settings_persist_ui_fields_and_accept_legacy_file() {
@@ -517,3 +514,4 @@ mod tests {
         assert_eq!(crate::i18n::lang_code(crate::i18n::Lang::ZhCn), LANG_ZH);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
