@@ -1,7 +1,8 @@
 use crate::diff;
 use crate::git::{
-    BlameLine, BlockAction, Comparison, Commit, CommitFile, CommitInfo, ConflictContent, Git, HunkError, HunkRequest,
-    MergeMode, OpKind, ResetMode, ResolveChoice, StashEntry, StatusEntry, apply_hunks,
+    BlameLine, BlockAction, Comparison, Commit, CommitFile, CommitInfo, ConflictChoice, ConflictContent,
+    ConflictMerge, Git, HunkError, HunkRequest, MergeMode, OpKind, ResetMode, ResolveChoice,
+    StashEntry, StatusEntry, apply_conflict_choices, apply_hunks,
 };
 use crate::ide;
 use crate::graph::GraphRow;
@@ -32,6 +33,12 @@ enum View {
     Conflict {
         selected: Option<String>,
         content: ConflictContent,
+        /// 逐块三方合并所需的冲突标记解析结果（文件不含冲突标记时为 None）
+        merge: Option<ConflictMerge>,
+        /// 每个冲突块的选择（下标与 `merge.blocks` 对应），未选择为 None
+        choices: Vec<Option<ConflictChoice>>,
+        /// 解析/选择所基于的工作区原文，写入前用于版本校验
+        expected: String,
     },
     /// 只读逐行提交视图（blame）
     Blame {
@@ -1243,14 +1250,26 @@ impl App {
                 }
             }
             View::Compare { base: DiffBase::Commit(_) | DiffBase::Between { .. }, .. } => {}
-            View::Conflict { selected, content } => {
+            View::Conflict { selected, content, merge, choices, expected } => {
                 // 重新加载当前冲突文件的三方内容；文件已解决则清空选择
                 let still_conflicted = selected.as_ref().is_some_and(|s| self.conflicts.contains(s));
                 if !still_conflicted {
                     *selected = None;
                     *content = ConflictContent::default();
+                    *merge = None;
+                    choices.clear();
+                    expected.clear();
                 } else if let Some(c) = snapshot.conflict_content {
                     *content = c;
+                    // 逐块合并数据随刷新重读（文件可能已被外部修改或解决）
+                    match selected.as_deref().and_then(|p| self.git.as_ref().map(|g| (g, p))) {
+                        Some((git, p)) => reload_conflict_merge(git, p, merge, choices, expected),
+                        None => {
+                            *merge = None;
+                            choices.clear();
+                            expected.clear();
+                        }
+                    }
                 }
             }
             View::Blame { lines, error, .. } => {
@@ -1367,9 +1386,16 @@ impl App {
     fn open_conflict_file(&mut self, path: String) {
         let Some(git) = &self.git else { return };
         let content = git.conflict_content(&path).unwrap_or_default();
+        let mut merge = None;
+        let mut choices = Vec::new();
+        let mut expected = String::new();
+        reload_conflict_merge(git, &path, &mut merge, &mut choices, &mut expected);
         self.view = View::Conflict {
             selected: Some(path),
             content,
+            merge,
+            choices,
+            expected,
         };
         self.conflict_dialog = false;
     }
@@ -1623,6 +1649,40 @@ impl App {
         }
     }
 
+    /// 逐块三方合并：把当前冲突文件按块选择写回工作区；全部块选完时暂存该文件。
+    fn apply_conflict_merge(&mut self) {
+        let Some(git) = self.git.clone() else { return };
+        let View::Conflict { selected: Some(path), choices, expected, .. } = &self.view else {
+            return;
+        };
+        let path = path.clone();
+        let choices = choices.clone();
+        let expected = expected.clone();
+        if choices.iter().all(Option::is_none) {
+            self.log_error(t!(ConflictNoChoice));
+            return;
+        }
+        match apply_conflict_choices(&git, &path, &expected, &choices) {
+            Ok(true) => {
+                self.log_info(tr!(ConflictAppliedAll, path));
+                // 文件已解决：刷新后冲突列表会移除它，返回日志视图
+                self.view = View::Log;
+                self.refresh();
+            }
+            Ok(false) => {
+                let pending = choices.iter().filter(|c| c.is_none()).count();
+                self.log_info(tr!(ConflictAppliedPartial, pending));
+                self.refresh();
+            }
+            Err(e @ HunkError::Stale) => {
+                self.log_error(e.message());
+                self.view = View::Log;
+                self.refresh();
+            }
+            Err(e) => self.log_error(tr!(ConflictApplyFailed, e.message())),
+        }
+    }
+
     /// 执行一个 git 操作；失败时也刷新（比如合并因冲突失败，需要展示冲突界面）
     fn git_op(&mut self, ok_msg: &str, f: impl FnOnce(&Git) -> Result<(), String>) {
         let Some(git) = &self.git else { return };
@@ -1822,6 +1882,35 @@ impl App {
                 self.refresh();
             }
             Err(e) => self.log_error(tr!(OperationFailed, e)),
+        }
+    }
+}
+
+/// 重新读取冲突文件并解析冲突标记；冲突块数量未变时保留原有选择，否则清空。
+fn reload_conflict_merge(
+    git: &Git,
+    path: &str,
+    merge: &mut Option<ConflictMerge>,
+    choices: &mut Vec<Option<ConflictChoice>>,
+    expected: &mut String,
+) {
+    let raw = git.read_worktree(path).ok().and_then(|b| String::from_utf8(b).ok());
+    let parsed = raw.as_deref().and_then(crate::git::parse_conflicts);
+    match parsed {
+        Some(m) => {
+            let old_count = choices.len();
+            let count = m.block_count();
+            if old_count != count {
+                choices.clear();
+                choices.resize(count, None);
+            }
+            *expected = m.raw.clone();
+            *merge = Some(m);
+        }
+        None => {
+            *merge = None;
+            choices.clear();
+            expected.clear();
         }
     }
 }
@@ -3266,6 +3355,87 @@ fn draw_node(
     }
 }
 
+/// 逐块三方合并的块列表：每块显示本地/远程（以及可用的基准）内容与选择按钮。
+/// 选择直接写入 `choices`（与 `merge.blocks` 下标对应）。
+fn render_conflict_blocks(
+    ui: &mut egui::Ui,
+    merge: &ConflictMerge,
+    choices: &mut [Option<ConflictChoice>],
+    pal: &Palette,
+) {
+    egui::ScrollArea::vertical()
+        .id_salt("conflict_blocks_scroll")
+        .max_height(360.0)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for (index, block) in merge.blocks.iter().enumerate() {
+                let current = choices.get(index).copied().flatten();
+                ui::card_frame(pal).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(tr!(ConflictBlockLabel, index + 1))
+                                .strong()
+                                .color(pal.text),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .selectable_label(current == Some(ConflictChoice::Both), t!(ConflictChoiceBoth))
+                                .clicked()
+                            {
+                                choices[index] = Some(ConflictChoice::Both);
+                            }
+                            if ui
+                                .selectable_label(current == Some(ConflictChoice::Theirs), t!(ConflictChoiceTheirs))
+                                .clicked()
+                            {
+                                choices[index] = Some(ConflictChoice::Theirs);
+                            }
+                            if ui
+                                .selectable_label(current == Some(ConflictChoice::Ours), t!(ConflictChoiceOurs))
+                                .clicked()
+                            {
+                                choices[index] = Some(ConflictChoice::Ours);
+                            }
+                            if current.is_some() && ui.small_button(t!(ConflictChoiceClear)).clicked() {
+                                choices[index] = None;
+                            }
+                        });
+                    });
+                    ui.add_space(2.0);
+                    ui.horizontal_top(|ui| {
+                        let col = (ui.available_width() - 16.0) / 3.0;
+                        let mut column = |title: &str, text: &str, color: egui::Color32| {
+                            ui.vertical(|ui| {
+                                ui.set_width(col);
+                                ui.label(egui::RichText::new(title).small().strong().color(color));
+                                egui::ScrollArea::both()
+                                    .id_salt(("conflict_block_col", index, title))
+                                    .max_height(120.0)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        for line in text.lines() {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(line).monospace().color(pal.text),
+                                                )
+                                                .wrap_mode(egui::TextWrapMode::Extend),
+                                            );
+                                        }
+                                    });
+                            });
+                        };
+                        column(t!(OursLabel), &block.ours, pal.accent_green);
+                        column(t!(TheirsLabel), &block.theirs, pal.accent_blue);
+                        if let Some(base) = &block.base {
+                            column("base", base, pal.muted);
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+            }
+        });
+}
+
 /// 右下角铃铛按钮：点击打开/关闭日志窗口；未读时右上角显示数量角标
 fn bell_button(ui: &mut egui::Ui, pal: &Palette, app: &mut App) {
     let unread = app.unread_count();
@@ -4601,9 +4771,10 @@ impl eframe::App for App {
                 });
                 if back { self.view = View::Log; }
             }
-            View::Conflict { selected, content } => {
+            View::Conflict { selected, content, merge, choices, expected } => {
                 let mut resolve: Option<ResolveChoice> = None;
                 let mut back = false;
+                let mut apply_choices = false;
 
                 ui.horizontal(|ui| {
                     back = ui::back_button(ui, t!(BackToConflictList), &pal).clicked();
@@ -4615,64 +4786,93 @@ impl eframe::App for App {
                     ui.horizontal(|ui| {
                         ui.monospace(p.as_str());
                         ui.separator();
-                        if ui.button(t!(UseOurs)).clicked() {
+                        let has_blocks = merge.as_ref().is_some_and(|m| m.is_conflicted());
+                        if ui.add_enabled(!has_blocks, egui::Button::new(t!(UseOurs))).clicked() {
                             resolve = Some(ResolveChoice::Ours);
                         }
-                        if ui.button(t!(UseTheirs)).clicked() {
+                        if ui.add_enabled(!has_blocks, egui::Button::new(t!(UseTheirs))).clicked() {
                             resolve = Some(ResolveChoice::Theirs);
                         }
-                        if ui.button(t!(UseBoth)).clicked() {
+                        if ui.add_enabled(!has_blocks, egui::Button::new(t!(UseBoth))).clicked() {
                             resolve = Some(ResolveChoice::Both);
                         }
                     });
                     ui.separator();
-                    let half = (ui.available_width() - 12.0) / 2.0;
-                    ui.horizontal_top(|ui| {
-                        ui.vertical(|ui| {
-                            ui.set_width(half);
-                            ui.strong(t!(OursLabel));
-                            egui::ScrollArea::both()
-                                .id_salt("conflict_ours")
-                                .show(ui, |ui| {
-                                    let text = content.ours.as_deref().unwrap_or(t!(NotExist));
-                                    for line in text.lines() {
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(line).monospace().color(
-                                                    pal.accent_green,
-                                                ),
-                                            )
-                                            .wrap_mode(egui::TextWrapMode::Extend),
-                                        );
-                                    }
-                                });
+                    if let Some(m) = merge.as_ref().filter(|m| m.is_conflicted()) {
+                        // ── 逐块三方合并（P2-6）──
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(tr!(ConflictBlocksTitle, m.block_count()))
+                                    .strong()
+                                    .color(pal.text),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let any = choices.iter().any(|c| c.is_some());
+                                if ui
+                                    .add_enabled(any, ui::primary_button(t!(ConflictApplyChoices), &pal))
+                                    .on_hover_text(t!(ConflictApplyHint))
+                                    .clicked()
+                                {
+                                    apply_choices = true;
+                                }
+                            });
                         });
+                        ui.add_space(4.0);
+                        render_conflict_blocks(ui, m, choices, &pal);
                         ui.separator();
-                        ui.vertical(|ui| {
-                            ui.set_width(half);
-                            ui.strong(t!(TheirsLabel));
-                            egui::ScrollArea::both()
-                                .id_salt("conflict_theirs")
-                                .show(ui, |ui| {
-                                    let text = content.theirs.as_deref().unwrap_or(t!(NotExist));
-                                    for line in text.lines() {
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(line).monospace().color(
-                                                    pal.accent_blue,
-                                                ),
-                                            )
-                                            .wrap_mode(egui::TextWrapMode::Extend),
-                                        );
-                                    }
-                                });
+                        // 兼容视图：当前文件整体内容（工作区文本，含标记时以块列表为准）
+                        let _ = expected;
+                    } else {
+                        let half = (ui.available_width() - 12.0) / 2.0;
+                        ui.horizontal_top(|ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(half);
+                                ui.strong(t!(OursLabel));
+                                egui::ScrollArea::both()
+                                    .id_salt("conflict_ours")
+                                    .show(ui, |ui| {
+                                        let text = content.ours.as_deref().unwrap_or(t!(NotExist));
+                                        for line in text.lines() {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(line).monospace().color(
+                                                        pal.accent_green,
+                                                    ),
+                                                )
+                                                .wrap_mode(egui::TextWrapMode::Extend),
+                                            );
+                                        }
+                                    });
+                            });
+                            ui.separator();
+                            ui.vertical(|ui| {
+                                ui.set_width(half);
+                                ui.strong(t!(TheirsLabel));
+                                egui::ScrollArea::both()
+                                    .id_salt("conflict_theirs")
+                                    .show(ui, |ui| {
+                                        let text = content.theirs.as_deref().unwrap_or(t!(NotExist));
+                                        for line in text.lines() {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(line).monospace().color(
+                                                        pal.accent_blue,
+                                                    ),
+                                                )
+                                                .wrap_mode(egui::TextWrapMode::Extend),
+                                            );
+                                        }
+                                    });
+                            });
                         });
-                    });
+                    }
                 } else {
                     ui.label(t!(NoConflictsToResolve));
                 }
 
-                if let Some(choice) = resolve {
+                if apply_choices {
+                    self.apply_conflict_merge();
+                } else if let Some(choice) = resolve {
                     self.resolve_conflict(choice);
                 } else if back {
                     self.view = View::Log;

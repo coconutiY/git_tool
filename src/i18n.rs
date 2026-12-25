@@ -391,6 +391,27 @@ catalog! {
     OursLabel => ("本地 (ours)", "Ours"),
     TheirsLabel => ("远程 (theirs)", "Theirs"),
     NoConflictsToResolve => ("没有需要解决的冲突。", "No conflicts to resolve."),
+    // 逐块三方合并（P2-6）
+    ConflictBlocksTitle => ("冲突块 ({})", "Conflict blocks ({})"),
+    ConflictBlockLabel => ("冲突块 {}", "Conflict {}"),
+    ConflictChoiceOurs => ("本地", "Ours"),
+    ConflictChoiceTheirs => ("远程", "Theirs"),
+    ConflictChoiceBoth => ("两者", "Both"),
+    ConflictChoiceClear => ("清除", "Clear"),
+    ConflictApplyChoices => ("应用选择", "Apply choices"),
+    ConflictApplyHint => (
+        "按块选择保留的内容；全部冲突块选择后会自动暂存该文件，未选完时只写入已选块并保留其余冲突标记。",
+        "Choose what to keep per block. Once every block is chosen the file is staged; otherwise only chosen blocks are written and the rest keep their markers.",
+    ),
+    ConflictAppliedAll => ("已按块解决冲突并暂存 {}", "Resolved and staged {}"),
+    ConflictAppliedPartial => ("已写入选择，仍有 {} 个冲突块待处理", "Choices written; {} block(s) still unresolved"),
+    ConflictNoChoice => ("请至少为一个冲突块选择保留内容", "Choose a side for at least one block"),
+    ConflictNoMarkers => (
+        "文件中没有可识别的冲突标记（可能已在外部解决）。",
+        "No recognizable conflict markers in the file (it may have been resolved externally).",
+    ),
+    ConflictApplyFailed => ("写入冲突解决结果失败: {}", "Failed to write conflict resolution: {}"),
+    ReadFileFailed => ("读取文件失败: {}", "Failed to read file: {}"),
 
     // ── 侧栏：分支 / 文件 / 更改 ──
     Files => ("文件", "Files"),

@@ -5,8 +5,10 @@ use std::process::Command;
 static TEMP_INDEX_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 mod hunk;
+mod merge;
 mod snapshot;
 pub use hunk::{BlockAction, Hunk, HunkError, HunkRequest, apply_hunks};
+pub use merge::{ConflictChoice, ConflictMerge, apply_conflict_choices, parse_conflicts};
 pub use snapshot::{Comparison, Snapshot, Version, WorkKind, redact_text};
 
 /// 当前可执行文件路径（用作 GIT_ASKPASS）
@@ -2000,6 +2002,12 @@ mod tests {
         let remotes = git.remote_branches().unwrap();
         assert!(remotes.iter().any(|b| b == "origin/master"), "{remotes:?}");
         assert!(remotes.iter().all(|b| !b.ends_with("/HEAD")), "{remotes:?}");
+
+        // 建立 origin/HEAD 符号引用后，`%(refname:short)` 会显示成 `origin`，列表必须仍然只有真实分支
+        run(&src, &["remote", "set-head", "origin", "-a"]);
+        let remotes = git.remote_branches().unwrap();
+        assert!(remotes.iter().any(|b| b == "origin/master"), "{remotes:?}");
+        assert!(remotes.iter().all(|b| b != "origin" && !b.ends_with("/HEAD")), "{remotes:?}");
     }
 
     #[test]
