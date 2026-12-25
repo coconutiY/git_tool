@@ -1144,6 +1144,46 @@ impl Git {
         self.cmd(&["stash", "drop", &format!("stash@{{{index}}}")]).map(|_| ())
     }
 
+    // ── 标签 ──
+
+    /// 校验标签名：拒绝空名、`-` 前缀与非法 ref 名。
+    pub fn validate_tag_name(&self, name: &str) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(crate::t!(BranchNameEmpty).to_string());
+        }
+        if name.starts_with('-') {
+            return Err(crate::t!(BranchNameDash).to_string());
+        }
+        let (ok, _, _) = self.cmd_raw(&["check-ref-format", &format!("refs/tags/{name}")])?;
+        if !ok {
+            return Err(crate::tr!(TagNameInvalid, name).to_string());
+        }
+        Ok(())
+    }
+
+    /// 创建标签：`message` 非空创建附注标签，否则创建轻量标签。`target` 为提交哈希或 revision。
+    pub fn create_tag(&self, name: &str, target: &str, message: Option<&str>) -> Result<(), String> {
+        let mut args = vec!["tag"];
+        if let Some(m) = message.map(str::trim).filter(|m| !m.is_empty()) {
+            args.push("-a");
+            args.push("-m");
+            args.push(m);
+        }
+        args.push(name);
+        args.push(target);
+        self.cmd(&args).map(|_| ())
+    }
+
+    pub fn delete_tag(&self, name: &str) -> Result<(), String> {
+        self.cmd(&["tag", "-d", name]).map(|_| ())
+    }
+
+    /// 检出标签（进入 detached HEAD，界面层负责先确认）
+    pub fn checkout_tag(&self, name: &str) -> Result<(), String> {
+        self.cmd(&["checkout", "--detach", &format!("refs/tags/{name}")]).map(|_| ())
+    }
+
     /// 旧的默认合并（保留给测试/兼容）
     #[cfg(test)]
     pub fn merge(&self, branch: &str) -> Result<String, String> {
@@ -2390,5 +2430,32 @@ mod tests {
         git.stash_pop(0).unwrap();
         assert!(git.stash_list().unwrap().is_empty());
         assert_eq!(std::fs::read_to_string(dir.join("keep.txt")).unwrap(), "again\n");
+    }
+
+    #[test]
+    fn tags_create_validate_and_delete() {
+        let dir = scratch_repo("tags");
+        let git = Git::open(&dir).unwrap();
+        let head = git.resolve_commit("HEAD").unwrap();
+        git.create_tag("v1.0", &head, None).unwrap();
+        git.create_tag("v1.1", &head, Some("release")).unwrap();
+        let tags = git.tags().unwrap();
+        assert!(tags.contains(&("v1.0".into(), head.clone())), "{tags:?}");
+        assert!(tags.contains(&("v1.1".into(), head.clone())), "{tags:?}");
+        // 附注标签应解引用到提交
+        let out = git.cmd(&["cat-file", "-t", "refs/tags/v1.1"]).unwrap();
+        assert_eq!(out.trim(), "tag");
+
+        for bad in ["", "-bad", "has space", "a..b"] {
+            assert!(git.validate_tag_name(bad).is_err(), "{bad:?}");
+        }
+        assert!(git.validate_tag_name("release/1.0").is_ok());
+
+        git.delete_tag("v1.0").unwrap();
+        assert!(!git.tags().unwrap().iter().any(|(n, _)| n == "v1.0"));
+
+        // 检出标签进入游离 HEAD（branches() 返回 "HEAD"）
+        git.checkout_tag("v1.1").unwrap();
+        assert_eq!(git.branches().unwrap().1, "HEAD");
     }
 }

@@ -453,6 +453,9 @@ catalog! {
     // ── P2：合并 / 变基 / 标签 / 暂存 ──
     MenuMergeIntoCurrent => ("合并到当前分支", "Merge into current branch"),
     MenuRebaseOnto => ("将当前分支变基到…", "Rebase current branch onto…"),
+    MenuTagHere => ("在此创建标签…", "Create tag here…"),
+    MenuDeleteTag => ("删除标签", "Delete tag"),
+    MenuCheckoutTag => ("检出标签（游离 HEAD）", "Check out tag (detached HEAD)"),
     MergeDialogTitle => ("合并到当前分支", "Merge into current branch"),
     MergeTargetLabel => ("合并来源", "Merge from"),
     MergeModeLabel => ("合并方式", "Merge mode"),
@@ -467,7 +470,25 @@ catalog! {
         "Commits on {} will be replayed onto {}. History will be rewritten.",
     ),
     RebaseDone => ("已将 {} 变基到 {}", "Rebased {} onto {}"),
+    MergeDone => ("已合并 {}", "Merged {}"),
+    MergeFailed => ("合并失败: {}", "Merge failed: {}"),
     RebaseFailed => ("变基失败: {}", "Rebase failed: {}"),
+    TagDialogTitle => ("创建标签", "Create tag"),
+    TagNameLabel => ("标签名", "Tag name"),
+    TagNameHint => ("如 v1.0.0", "e.g. v1.0.0"),
+    TagTargetLabel => ("目标提交", "Target commit"),
+    TagMessageLabel => ("说明（可选，填写后创建附注标签）", "Message (optional; creates an annotated tag)"),
+    TagMessageHint => ("留空创建轻量标签", "Leave blank for a lightweight tag"),
+    TagCreated => ("已创建标签 {}", "Created tag {}"),
+    TagDeleted => ("已删除标签 {}", "Deleted tag {}"),
+    TagNameInvalid => ("标签名不合法: {}", "Invalid tag name: {}"),
+    TagCheckoutTitle => ("确认检出标签", "Confirm tag checkout"),
+    TagCheckoutBody => (
+        "将检出标签 {}，仓库进入游离 HEAD（detached HEAD）状态；后续提交不属于任何分支。",
+        "Checking out tag {} enters a detached HEAD state; new commits will not belong to any branch.",
+    ),
+    ConfirmCheckoutTagButton => ("确认检出", "Check out"),
+    TagCheckoutDone => ("已检出标签 {}", "Checked out tag {}"),
 
     // Stash
     StashTitle => ("暂存更改 (Stash)", "Stash changes"),
@@ -488,8 +509,6 @@ catalog! {
     StashApplyFailed => ("应用 stash 失败: {}", "Failed to apply stash: {}"),
     StashPopFailed => ("弹出 stash 失败: {}", "Failed to pop stash: {}"),
     StashPushFailed => ("暂存更改失败: {}", "Failed to stash changes: {}"),
-    MergeDone => ("已合并 {}", "Merged {}"),
-    MergeFailed => ("合并失败: {}", "Merge failed: {}"),
 
     // ── 详情 / 对比视图 ──
     BackToLog => ("返回日志", "Back to log"),

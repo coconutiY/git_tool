@@ -158,6 +158,15 @@ struct RebaseDialog {
     target: String,
 }
 
+/// 创建标签对话框
+struct TagDialog {
+    name: String,
+    message: String,
+    target: String,
+    target_label: String,
+    error: Option<String>,
+}
+
 /// 需要凭证的远程操作
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RemoteOp {
@@ -237,6 +246,8 @@ pub enum LogCmd {
     Compare(String),
     /// 把所选提交合并到当前分支
     Merge(String),
+    /// 在所选提交上创建标签
+    Tag(String),
 }
 
 /// 日志列表的交互/显示状态（表头、选中行、列宽、悬停气泡、是否还有更多）
@@ -440,6 +451,9 @@ pub struct App {
     exit_conflict_after_refresh: bool,
     merge_dialog: Option<MergeDialog>,
     rebase_dialog: Option<RebaseDialog>,
+    tag_dialog: Option<TagDialog>,
+    /// 待确认检出的标签名（检出会进入游离 HEAD）
+    confirm_checkout_tag: Option<String>,
     /// stash 管理窗口
     stash_open: bool,
     stash_list: Vec<StashEntry>,
@@ -543,6 +557,8 @@ impl Default for App {
             exit_conflict_after_refresh: false,
             merge_dialog: None,
             rebase_dialog: None,
+            tag_dialog: None,
+            confirm_checkout_tag: None,
             stash_open: false,
             stash_list: Vec::new(),
             stash_message: String::new(),
@@ -996,6 +1012,7 @@ impl App {
                 self.confirm_discard_file = None;
                 self.merge_dialog = None;
                 self.rebase_dialog = None;
+                self.tag_dialog = None;
                 self.stash_open = false;
                 self.stash_list.clear();
                 self.start_watcher();
@@ -1579,6 +1596,22 @@ impl App {
         self.rebase_dialog = Some(RebaseDialog {
             target: target.to_string(),
         });
+    }
+
+    /// 打开「创建标签」对话框
+    fn open_tag_dialog(&mut self, target: &str, label: Option<&str>) {
+        self.tag_dialog = Some(TagDialog {
+            name: String::new(),
+            message: String::new(),
+            target: target.to_string(),
+            target_label: label.unwrap_or(target).to_string(),
+            error: None,
+        });
+    }
+
+    /// 标签列表（名称 + 指向的提交哈希）
+    fn tags(&self) -> Vec<(String, String)> {
+        self.git.as_ref().and_then(|g| g.tags().ok()).unwrap_or_default()
     }
 
     /// 执行合并（失败时保留冲突状态并刷新，让冲突解决界面出现）
@@ -2806,6 +2839,10 @@ fn branch_row(ui: &mut egui::Ui, display: &str, b: &str, is_cur: bool, pal: &Pal
             menu_action = Some(2);
             ui.close();
         }
+        if ui.button(t!(MenuTagHere)).clicked() {
+            menu_action = Some(11);
+            ui.close();
+        }
         ui.separator();
         if ui.button(tr!(NewWorktreeFrom, b)).clicked() {
             menu_action = Some(3);
@@ -2872,6 +2909,7 @@ fn branch_row(ui: &mut egui::Ui, display: &str, b: &str, is_cur: bool, pal: &Pal
             }
             Some(9) => app.open_merge_dialog(b, None),
             Some(10) => app.open_rebase_dialog(b),
+            Some(11) => app.open_tag_dialog(b, Some(b)),
             _ => {}
         }
     });
@@ -2928,6 +2966,10 @@ fn draw_branch_tree(
                         }
                         if ui.button(t!(MenuRebaseOnto)).clicked() {
                             app.open_rebase_dialog(b);
+                            ui.close();
+                        }
+                        if ui.button(t!(MenuTagHere)).clicked() {
+                            app.open_tag_dialog(b, Some(b));
                             ui.close();
                         }
                     });
@@ -3782,7 +3824,47 @@ impl eframe::App for App {
                                     });
                             });
 
-                        // 3) 远程分支（折叠面板，按 '/' 组织成树）。右键标题 → 管理远程
+                        // 3) 标签（折叠面板，右键创建/删除/检出）
+                        let tags = self.tags();
+                        section_header(ui, "section_tags", true, &tr!(CompareTags, tags.len()), 12.5, &pal, |ui| {
+                                if tags.is_empty() {
+                                    ui.weak(t!(StashEmpty));
+                                } else {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("tag_list_scroll")
+                                        .max_height(120.0)
+                                        .show(ui, |ui| {
+                                            let mut action: Option<(usize, String)> = None;
+                                            for (name, _hash) in &tags {
+                                                let resp = ui.horizontal(|ui| {
+                                                    ui.label(icon_text(icon::TAG, pal.ref_tag));
+                                                    ui.label(egui::RichText::new(name).color(pal.text));
+                                                }).response;
+                                                resp.context_menu(|ui| {
+                                                    ui.label(egui::RichText::new(name).monospace());
+                                                    ui.separator();
+                                                    if ui.button(t!(MenuCheckoutTag)).clicked() {
+                                                        action = Some((0, name.clone()));
+                                                        ui.close();
+                                                    }
+                                                    if ui.button(t!(MenuDeleteTag)).clicked() {
+                                                        action = Some((1, name.clone()));
+                                                        ui.close();
+                                                    }
+                                                });
+                                            }
+                                            if let Some((kind, name)) = action {
+                                                match kind {
+                                                    0 => self.confirm_checkout_tag = Some(name),
+                                                    1 => self.git_op(&tr!(TagDeleted, name), |g| g.delete_tag(&name)),
+                                                    _ => {}
+                                                }
+                                            }
+                                        });
+                                }
+                            });
+
+                        // 4) 远程分支（折叠面板，按 '/' 组织成树）。右键标题 → 管理远程
                         let remote_resp =
                             section_header(ui, "section_remote_branches", true, &tr!(RemoteBranches, self.remote_branches.len()), 12.5, &pal, |ui| {
                                     if self.remote_branches.is_empty() {
@@ -4454,6 +4536,7 @@ impl eframe::App for App {
                     Some(LogCmd::Open(h)) => self.open_commit(&h),
                     Some(LogCmd::Compare(h)) => self.open_compare_dialog(Some(&h), None),
                     Some(LogCmd::Merge(h)) => self.open_merge_dialog(&h, Some(&h)),
+                    Some(LogCmd::Tag(h)) => self.open_tag_dialog(&h, Some(&h)),
                     Some(LogCmd::CherryPick(h)) => {
                         self.git_op(t!(CherryPickDone), |g| g.cherry_pick(&h))
                     }
@@ -5056,6 +5139,105 @@ impl eframe::App for App {
                 self.do_rebase(target);
             } else if !cancelled {
                 self.rebase_dialog = Some(dlg);
+            }
+        }
+
+        // 创建标签对话框
+        if let Some(mut dlg) = self.tag_dialog.take() {
+            let mut cancelled = false;
+            let mut submitted = false;
+            let modal = ui::dialog_modal(egui::Id::new("dlg_tag"), &pal).show(ui.ctx(), |ui| {
+                ui.set_min_width(400.0);
+                ui::dialog_header(ui, icon::TAG, pal.accent_blue, t!(TagDialogTitle), &pal);
+                ui::form_row(ui, t!(TagTargetLabel), &pal, |ui| {
+                    ui.label(egui::RichText::new(&dlg.target_label).monospace().color(pal.text));
+                });
+                ui.add_space(6.0);
+                ui::form_row(ui, t!(TagNameLabel), &pal, |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut dlg.name)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(t!(TagNameHint)),
+                    );
+                });
+                ui.add_space(6.0);
+                ui::form_row(ui, t!(TagMessageLabel), &pal, |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut dlg.message)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(t!(TagMessageHint)),
+                    );
+                });
+                if let Some(err) = &dlg.error {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(err).small().color(pal.diff_del));
+                }
+                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui::dialog_footer(ui, |ui| {
+                    if ui.add(ui::secondary_button(t!(Cancel), &pal)).clicked() {
+                        cancelled = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let can = !dlg.name.trim().is_empty();
+                        if ui.add_enabled(can, ui::primary_button(t!(Create), &pal)).clicked() || (can && enter) {
+                            submitted = true;
+                        }
+                    });
+                });
+            });
+            if modal.should_close() && !submitted {
+                cancelled = true;
+            }
+            if submitted {
+                let name = dlg.name.trim().to_string();
+                let message = dlg.message.trim().to_string();
+                let target = dlg.target.clone();
+                let valid = self.git.as_ref().map(|g| g.validate_tag_name(&name));
+                match valid {
+                    Some(Ok(())) => {
+                        self.git_op(&tr!(TagCreated, name), |g| {
+                            g.create_tag(&name, &target, (!message.is_empty()).then_some(message.as_str()))
+                        });
+                    }
+                    Some(Err(e)) => {
+                        dlg.error = Some(e);
+                        self.tag_dialog = Some(dlg);
+                    }
+                    None => {}
+                }
+            } else if !cancelled {
+                self.tag_dialog = Some(dlg);
+            }
+        }
+
+        // 检出标签确认（进入游离 HEAD）
+        if let Some(name) = self.confirm_checkout_tag.take() {
+            let mut confirmed = false;
+            let mut cancelled = false;
+            let modal = ui::dialog_modal(egui::Id::new("dlg_checkout_tag"), &pal).show(ui.ctx(), |ui| {
+                ui.set_min_width(420.0);
+                ui::dialog_header(ui, icon::TAG, pal.accent_blue, t!(TagCheckoutTitle), &pal);
+                ui.label(egui::RichText::new(tr!(TagCheckoutBody, name)).color(pal.text));
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(&name).monospace().small().color(pal.muted));
+                ui::dialog_footer(ui, |ui| {
+                    if ui.add(ui::secondary_button(t!(Cancel), &pal)).clicked() {
+                        cancelled = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(ui::primary_button(t!(ConfirmCheckoutTagButton), &pal)).clicked() {
+                            confirmed = true;
+                        }
+                    });
+                });
+            });
+            if modal.should_close() && !confirmed {
+                cancelled = true;
+            }
+            if confirmed {
+                self.git_op(&tr!(TagCheckoutDone, name), |g| g.checkout_tag(&name));
+            } else if !cancelled {
+                self.confirm_checkout_tag = Some(name);
             }
         }
 
