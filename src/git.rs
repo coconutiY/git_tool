@@ -1,6 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// 临时索引文件名的递增序号：`SystemTime` 在 Windows 上分辨率较粗，并行提交时仅靠时间戳可能重名。
+static TEMP_INDEX_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 mod hunk;
 mod snapshot;
 pub use hunk::{BlockAction, Hunk, HunkError, HunkRequest, apply_hunks};
@@ -524,13 +527,33 @@ impl Git {
     }
 
     /// 远程分支（形如 origin/main；跳过 origin/HEAD 这类符号引用）
+    ///
+    /// `%(refname:short)` 会把 `refs/remotes/origin/HEAD` 显示成没有后缀的 `origin`，
+    /// 所以不能按短名过滤，必须用完整 refname 和 `%(symref)` 判断。
     pub fn remote_branches(&self) -> Result<Vec<String>, String> {
-        let raw = self.cmd(&["branch", "-r", "--format=%(refname:short)"])?;
-        Ok(raw
-            .lines()
-            .filter(|l| !l.is_empty() && !l.ends_with("/HEAD"))
-            .map(|s| s.to_string())
-            .collect())
+        let raw = self.cmd(&[
+            "for-each-ref",
+            "--format=%(refname)%1f%(symref)",
+            "refs/remotes",
+        ])?;
+        let mut out = Vec::new();
+        for line in raw.lines() {
+            let mut parts = line.split('\x1f');
+            let full = parts.next().unwrap_or_default();
+            let symref = parts.next().unwrap_or_default();
+            // 符号引用（远程 HEAD 指向默认分支）不是可检出的远程分支
+            if !symref.is_empty() || full.ends_with("/HEAD") {
+                continue;
+            }
+            let Some(name) = full.strip_prefix("refs/remotes/") else {
+                continue;
+            };
+            if !name.is_empty() {
+                out.push(name.to_string());
+            }
+        }
+        out.sort();
+        Ok(out)
     }
 
     /// 各分支末端对应的提交哈希：(显示名, 完整 hash)，含本地分支与远程跟踪分支（排除 */HEAD）。
@@ -566,6 +589,7 @@ impl Git {
         Ok(out)
     }
 
+    #[cfg(test)]
     pub fn stage(&self, paths: &[String]) -> Result<(), String> {
         let mut args = vec!["add", "-A", "--"];
         for p in paths {
@@ -574,17 +598,139 @@ impl Git {
         self.cmd(&args).map(|_| ())
     }
 
+    /// 提交所选路径。
+    ///
+    /// 不能直接对工作区执行 `add -A` 后提交：那样会把按差异块只暂存了部分内容的文件整体提交，
+    /// 覆盖暂存区的选择（`git commit -- <path>` 本身也只认工作区内容、忽略索引）。
+    /// 这里在临时索引上操作：已暂存的勾选路径保留暂存区内容，未暂存的勾选路径才补 `add -A`，
+    /// 未勾选路径恢复成 HEAD 状态，然后提交整个临时索引；真实索引在成功后仅同步勾选路径。
+    /// 未勾选文件和未暂存的差异块都保持原样。
     pub fn commit(&self, message: &str, paths: &[String]) -> Result<(), String> {
-        self.stage(paths)?;
-        let mut args = vec!["commit", "-m", message, "--"];
-        for p in paths {
-            args.push(p);
+        if paths.is_empty() {
+            return Err(crate::t!(NoFilesChecked).to_string());
         }
-        self.cmd(&args).map(|_| ())
+        self.commit_with_temp_index(paths, &["commit", "-q", "-m", message])
+    }
+
+    /// 在临时索引上按勾选路径提交：已暂存的勾选路径保留暂存区内容，未暂存的勾选路径才补 `add -A`，
+    /// 未勾选路径恢复成 HEAD 状态，然后提交整个临时索引；真实索引在成功后仅同步勾选路径。
+    fn commit_with_temp_index(&self, paths: &[String], commit_args: &[&str]) -> Result<(), String> {
+        let st = self.status()?;
+        let selected: std::collections::HashSet<&str> = paths.iter().map(String::as_str).collect();
+        // 勾选了重命名后的新路径时，旧路径的删除也属于这次提交。
+        let mut touched: Vec<String> = paths.to_vec();
+        let mut need_add: Vec<String> = Vec::new();
+        let mut unselected: Vec<String> = Vec::new();
+        for e in &st {
+            if selected.contains(e.path.as_str()) {
+                if let Some(old) = &e.old_path {
+                    if !touched.contains(old) {
+                        touched.push(old.clone());
+                    }
+                }
+                // 暂存区已有内容（含部分暂存）时以暂存区为准；只有未暂存修改/未跟踪文件才补 add。
+                if e.index == '.' || e.index == '?' {
+                    need_add.push(e.path.clone());
+                }
+            } else if e.index != '.' && e.index != '?' {
+                unselected.push(e.path.clone());
+                if let Some(old) = &e.old_path {
+                    unselected.push(old.clone());
+                }
+            }
+        }
+        let has_head = self.has_head();
+        let Some(dir) = self.absolute_git_dir() else {
+            return Err(crate::t!(GitCommandFailed).to_string());
+        };
+        let tmp = std::env::temp_dir().join(format!(
+            "git_tool_index_{}_{}_{}.tmp",
+            std::process::id(),
+            TEMP_INDEX_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        // 没提交过（unborn）分支时 `.git/index` 还不存在，直接复制会失败；用空索引更贴近真实情况。
+        let index = dir.join("index");
+        if index.exists() {
+            std::fs::copy(&index, &tmp).map_err(|e| crate::tr!(GitExecFailed, e))?;
+        }
+        let env = vec![("GIT_INDEX_FILE".to_string(), tmp.to_string_lossy().to_string())];
+
+        let result = (|| -> Result<(), String> {
+            if !need_add.is_empty() {
+                let mut add = vec!["add", "-A", "--"];
+                add.extend(need_add.iter().map(String::as_str));
+                self.cmd_env(&add, &env)?;
+            }
+            // 未勾选路径恢复成 HEAD 状态（工作区文件不动），不随本次提交进入 HEAD。
+            if !unselected.is_empty() {
+                let mut reset: Vec<&str> = vec!["reset", "-q"];
+                if has_head {
+                    reset.push("HEAD");
+                }
+                reset.push("--");
+                reset.extend(unselected.iter().map(String::as_str));
+                self.cmd_env(&reset, &env)?;
+            }
+            // 不带 pathspec：提交临时索引里的完整内容，保证部分暂存的差异块按暂存区原样提交。
+            self.cmd_env(commit_args, &env).map(|_| ())
+        })();
+        let _ = std::fs::remove_file(&tmp);
+        let mut lock = tmp.as_os_str().to_os_string();
+        lock.push(".lock");
+        let _ = std::fs::remove_file(std::path::PathBuf::from(lock));
+        if result.is_ok() {
+            // 真实索引与新的 HEAD 对齐：勾选路径的暂存差异变为已提交，未勾选路径的暂存状态保留。
+            // 同步失败不影响已经成功的提交，界面刷新后会基于实际状态重新展示。
+            let mut reset = vec!["reset".to_string(), "-q".to_string(), "HEAD".to_string(), "--".to_string()];
+            reset.extend(touched.iter().cloned());
+            let specs: Vec<&str> = reset.iter().map(String::as_str).collect();
+            let _ = self.cmd_raw(&specs);
+        }
+        result
+    }
+
+    /// 真实 gitdir 的绝对路径（linked worktree 中 `root/.git` 是文件，状态文件在真实 gitdir 里）
+    fn absolute_git_dir(&self) -> Option<std::path::PathBuf> {
+        let raw = self.cmd(&["rev-parse", "--absolute-git-dir"]).ok()?;
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| std::path::PathBuf::from(trimmed))
     }
 
     pub fn checkout(&self, branch: &str) -> Result<(), String> {
         self.cmd(&["checkout", branch]).map(|_| ())
+    }
+
+    /// 本地分支是否已存在（精确匹配完整引用，避免把 `feat/foo` 当成 `origin/feat/foo` 的后缀）。
+    pub fn local_branch_exists(&self, name: &str) -> bool {
+        self.cmd_raw(&["show-ref", "--verify", "--quiet", &format!("refs/heads/{name}")])
+            .map(|(ok, _, _)| ok)
+            .unwrap_or(false)
+    }
+
+    /// 把远程分支检出为本地分支，而不是只检出远程引用进入 detached HEAD。
+    ///
+    /// 远程名取第一段（`origin/feat/x` → 本地 `feat/x`）；本地同名分支已存在则直接切换，
+    /// 否则用 `checkout --track` 建立跟踪本地分支。
+    pub fn checkout_remote_branch(&self, remote_branch: &str) -> Result<String, String> {
+        let local = remote_branch
+            .split_once('/')
+            .map(|(_, rest)| rest)
+            .unwrap_or(remote_branch);
+        if local.is_empty() {
+            return Err(crate::tr!(GitParseCommitFailed, remote_branch).to_string());
+        }
+        if self.local_branch_exists(local) {
+            self.checkout(local)?;
+        } else {
+            // `git checkout --track` 会把名字里的 `/` 当成远程分支语法，参数前不加 `--`；
+            // 调用方传入的是 `remote_branches()` 的输出，不含 `-` 前缀。
+            self.cmd(&["checkout", "--track", remote_branch])?;
+        }
+        Ok(local.to_string())
     }
 
     /// 某次提交的完整信息（作者、日期、父提交、提交说明）
@@ -800,6 +946,13 @@ impl Git {
         self.cmd(&["merge", "--no-edit", branch])
     }
 
+    /// 是否存在提交（unborn 分支没有 HEAD）
+    pub fn has_head(&self) -> bool {
+        self.cmd_raw(&["rev-parse", "--verify", "-q", "HEAD"])
+            .map(|(ok, _, _)| ok)
+            .unwrap_or(false)
+    }
+
     /// 冲突文件列表
     pub fn conflicts(&self) -> Vec<String> {
         self.status()
@@ -812,16 +965,19 @@ impl Git {
             .unwrap_or_default()
     }
 
-    /// 是否处于合并/拣选/回滚进行中（MERGE_HEAD / CHERRY_PICK_HEAD / REVERT_HEAD 存在）
+    /// 是否处于合并/拣选/回滚/变基进行中
+    ///
+    /// 状态文件位于当前工作树对应的真实 gitdir 下：主仓库是 `.git/`，linked worktree 是
+    /// `.git/worktrees/<name>/`，所以不能直接用 `root/.git` 拼路径。
     pub fn op_in_progress(&self) -> Option<OpKind> {
+        let dir = self.absolute_git_dir()?;
         for (file, kind) in [
             ("MERGE_HEAD", OpKind::Merge),
             ("CHERRY_PICK_HEAD", OpKind::CherryPick),
             ("REVERT_HEAD", OpKind::Revert),
             ("REBASE_HEAD", OpKind::Rebase),
         ] {
-            let p = self.root.join(".git").join(file);
-            if p.exists() {
+            if dir.join(file).exists() {
                 return Some(kind);
             }
         }
@@ -1664,5 +1820,152 @@ mod tests {
         let rs = git.remotes().unwrap();
         assert_eq!(rs.len(), 1);
         assert_eq!(rs[0].0, "origin");
+    }
+
+    #[test]
+    fn commit_selected_only_commits_staged_content() {
+        let dir = scratch_repo("commit_selected");
+        let git = Git::open(&dir).unwrap();
+        let init = git.cmd(&["rev-parse", "HEAD"]).unwrap();
+
+        // keep.txt：先暂存一部分内容，再在工作区继续修改（模拟按差异块只暂存第 1 块）。
+        std::fs::write(dir.join("keep.txt"), "hello\nworld\n").unwrap();
+        git.stage(&["keep.txt".into()]).unwrap();
+        std::fs::write(dir.join("keep.txt"), "hello\nworld\nmore\n").unwrap();
+        // staged.txt：已暂存但未勾选。
+        std::fs::write(dir.join("staged.txt"), "s\n").unwrap();
+        git.stage(&["staged.txt".into()]).unwrap();
+        // added.txt：未跟踪且勾选；work.txt：只改工作区且勾选。
+        std::fs::write(dir.join("added.txt"), "a\n").unwrap();
+        std::fs::write(dir.join("work.txt"), "w\n").unwrap();
+
+        let selected: Vec<String> =
+            ["keep.txt", "added.txt", "work.txt"].iter().map(|s| s.to_string()).collect();
+        git.commit("only selected", &selected).unwrap();
+
+        // 提交里 keep.txt 只包含暂存区版本，不包含工作区后续修改。
+        assert_eq!(git.cmd(&["show", "HEAD:keep.txt"]).unwrap(), "hello\nworld\n");
+        assert_eq!(git.cmd(&["show", "HEAD:added.txt"]).unwrap(), "a\n");
+        assert_eq!(git.cmd(&["show", "HEAD:work.txt"]).unwrap(), "w\n");
+        // 未勾选的 staged.txt 不进入提交，且仍保持暂存状态。
+        assert!(!git.cmd_raw(&["cat-file", "-e", "HEAD:staged.txt"]).unwrap().0);
+        let st = git.status().unwrap();
+        let staged = st.iter().find(|e| e.path == "staged.txt").unwrap();
+        assert_eq!(staged.index, 'A');
+        // keep.txt 的第二块仍在工作区。
+        assert_eq!(std::fs::read_to_string(dir.join("keep.txt")).unwrap(), "hello\nworld\nmore\n");
+        let keep = st.iter().find(|e| e.path == "keep.txt").unwrap();
+        assert_eq!((keep.index, keep.worktree), ('.', 'M'));
+        assert_eq!(git.cmd(&["rev-parse", "HEAD^"]).unwrap().trim(), init.trim());
+    }
+
+    #[test]
+    fn commit_selected_handles_rename_and_unborn() {
+        let dir = scratch_repo("commit_rename");
+        let git = Git::open(&dir).unwrap();
+        git.cmd(&["mv", "keep.txt", "renamed.txt"]).unwrap();
+        git.commit("rename only", &["renamed.txt".into()]).unwrap();
+        let tree = git.cmd(&["ls-tree", "-r", "--name-only", "HEAD"]).unwrap();
+        assert!(tree.contains("renamed.txt"));
+        assert!(!tree.lines().any(|l| l == "keep.txt"));
+        // 真实索引同步后不应留下「旧路径已删除」的暂存差异。
+        let st = git.status().unwrap();
+        assert!(st.iter().all(|e| e.path != "keep.txt" && e.path != "renamed.txt"), "{st:?}");
+
+        // unborn 分支（没有任何提交）也能勾选提交。
+        let fresh = std::env::temp_dir().join(format!("git_tool_test_unborn_commit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&fresh);
+        std::fs::create_dir_all(&fresh).unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@t.com"],
+            vec!["config", "user.name", "tester"],
+        ] {
+            let ok = Command::new("git").arg("-C").arg(&fresh).args(&args).status().unwrap().success();
+            assert!(ok, "git {args:?}");
+        }
+        std::fs::write(fresh.join("first.txt"), "1\n").unwrap();
+        let g2 = Git::open(&fresh).unwrap();
+        g2.commit("first", &["first.txt".into()]).unwrap();
+        assert_eq!(g2.cmd(&["show", "HEAD:first.txt"]).unwrap(), "1\n");
+        let _ = std::fs::remove_dir_all(&fresh);
+    }
+
+    #[test]
+    fn checkout_remote_branch_creates_local_branch() {
+        let src = scratch_repo("checkout_remote");
+        let bare = std::env::temp_dir().join(format!("git_tool_test_bare4_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&bare);
+        let run = |cwd: &Path, args: &[&str]| {
+            let st = Command::new("git").arg("-C").arg(cwd).args(args).status().unwrap();
+            assert!(st.success(), "git {:?} failed", args);
+        };
+        std::fs::create_dir_all(&bare).unwrap();
+        run(&bare, &["init", "-q", "--bare"]);
+        let git = Git::open(&src).unwrap();
+        git.cmd(&["remote", "add", "origin", bare.to_str().unwrap()]).unwrap();
+        // 源仓库推一个 feature 分支，然后切回主分支并把本地 feature 删掉，只留远程引用。
+        git.create_branch("feature", false).unwrap();
+        git.cmd(&["push", "-q", "origin", "feature"]).unwrap();
+        git.cmd(&["fetch", "-q", "origin"]).unwrap();
+        git.cmd(&["branch", "-D", "feature"]).unwrap();
+        assert!(!git.local_branch_exists("feature"));
+
+        let local = git.checkout_remote_branch("origin/feature").unwrap();
+        assert_eq!(local, "feature");
+        assert!(git.local_branch_exists("feature"));
+        assert_eq!(git.branches().unwrap().1, "feature");
+        assert_eq!(git.cmd(&["branch", "--show-current"]).unwrap().trim(), "feature");
+        // 已建立上游跟踪。
+        assert_eq!(git.cmd(&["rev-parse", "--abbrev-ref", "feature@{upstream}"]).unwrap().trim(), "origin/feature");
+        // 切回主分支后再检出：本地分支已存在，直接切换，不重复创建也不进入 detached HEAD。
+        git.checkout("master").unwrap();
+        let again = git.checkout_remote_branch("origin/feature").unwrap();
+        assert_eq!(again, "feature");
+        assert_eq!(git.cmd(&["branch", "--show-current"]).unwrap().trim(), "feature");
+        let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    #[test]
+    fn op_in_progress_detects_linked_worktree_merge() {
+        let dir = scratch_repo("worktree_op");
+        let git = Git::open(&dir).unwrap();
+        // master 与 other 从同一提交分叉并修改同一文件，方便在 worktree 中制造合并冲突。
+        git.cmd(&["checkout", "-qb", "other"]).unwrap();
+        std::fs::write(dir.join("keep.txt"), "other side\n").unwrap();
+        git.commit("other side", &["keep.txt".into()]).unwrap();
+        git.checkout("master").unwrap();
+        std::fs::write(dir.join("keep.txt"), "master side\n").unwrap();
+        git.commit("master side", &["keep.txt".into()]).unwrap();
+
+        let wt = std::env::temp_dir().join(format!("git_tool_test_wt_merge_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&wt);
+        git.worktree_add(wt.to_str().unwrap(), "other").unwrap();
+        // linked worktree 的 `.git` 是文件，状态文件在真实 gitdir 里。
+        assert!(wt.join(".git").is_file());
+        let wt_git = Git::open(&wt).unwrap();
+        // 合并冲突：命令返回失败，但 MERGE_HEAD 已经写入。
+        let (ok, _, _) = wt_git.cmd_raw(&["merge", "--no-edit", "master"]).unwrap();
+        assert!(!ok);
+        assert_eq!(wt_git.op_in_progress(), Some(OpKind::Merge));
+        assert!(!wt_git.conflicts().is_empty());
+
+        wt_git.abort_op().unwrap();
+        assert_eq!(wt_git.op_in_progress(), None);
+        assert!(wt_git.conflicts().is_empty());
+
+        // 再次合并并走「解决冲突 → 继续完成操作」路径。
+        let (ok, _, _) = wt_git.cmd_raw(&["merge", "--no-edit", "master"]).unwrap();
+        assert!(!ok);
+        assert_eq!(wt_git.op_in_progress(), Some(OpKind::Merge));
+        let conflicts = wt_git.conflicts();
+        for p in &conflicts {
+            wt_git.resolve_conflict(p, ResolveChoice::Ours).unwrap();
+        }
+        wt_git.continue_op().unwrap();
+        assert_eq!(wt_git.op_in_progress(), None);
+        let parents = wt_git.cmd(&["rev-list", "--parents", "-n", "1", "HEAD"]).unwrap();
+        assert_eq!(parents.split_whitespace().count(), 3, "expected merge commit: {parents}");
+        let _ = std::fs::remove_dir_all(&wt);
     }
 }

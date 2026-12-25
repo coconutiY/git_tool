@@ -2471,7 +2471,11 @@ fn draw_branch_tree(
                         ui.label(egui::RichText::new(b.as_str()).monospace());
                         ui.separator();
                         if ui.button(t!(CheckoutAsLocal)).clicked() {
-                            app.git_op(&tr!(SwitchedTo, b), |g| g.checkout(b));
+                            // 远程分支 `origin/feat` 对应的本地名是去掉远程前缀后的 `feat`
+                            let local = b.split_once('/').map(|(_, rest)| rest).unwrap_or(b);
+                            app.git_op(&tr!(SwitchedTo, local), |g| {
+                                g.checkout_remote_branch(b).map(|_| ())
+                            });
                             ui.close();
                         }
                     });
