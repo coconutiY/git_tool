@@ -372,6 +372,8 @@ pub mod icon {
     pub const FILTER_PATH: &str = "\u{E39C}";
     /// 引用标签（空心标签图标）
     pub const TAG: &str = "\u{E478}";
+    /// 比较两个版本（git diff 图标）
+    pub const GIT_DIFF: &str = "\u{E27C}";
 }
 
 /// 按文件名/扩展名选文件图标

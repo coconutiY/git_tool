@@ -652,6 +652,10 @@ pub fn draw_log_list(
                         cmd = Some(LogCmd::Open(c.hash.clone()));
                         ui.close();
                     }
+                    if ui.button(crate::t!(MenuCompareWith)).clicked() {
+                        cmd = Some(LogCmd::Compare(c.hash.clone()));
+                        ui.close();
+                    }
                     if ui.button(crate::t!(MenuCherryPick)).clicked() {
                         cmd = Some(LogCmd::CherryPick(c.hash.clone()));
                         ui.close();

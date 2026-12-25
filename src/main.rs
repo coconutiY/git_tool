@@ -4,6 +4,7 @@ mod diff;
 mod git;
 mod graph;
 mod i18n;
+mod ide;
 mod log_filter;
 mod log_view;
 mod theme;

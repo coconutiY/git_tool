@@ -1,8 +1,9 @@
 use crate::diff;
 use crate::git::{
-    Comparison,
-    Commit, CommitFile, CommitInfo, ConflictContent, Git, OpKind, ResetMode, ResolveChoice, StatusEntry,
+    BlockAction, Comparison, Commit, CommitFile, CommitInfo, ConflictContent, Git, HunkError, HunkRequest,
+    OpKind, ResetMode, ResolveChoice, StatusEntry, apply_hunks,
 };
+use crate::ide;
 use crate::graph::GraphRow;
 use crate::log_filter::{DateFilter, DateQuick, LogFilters, LogSearch, collect_authors, collect_paths};
 use crate::log_view::{self, LogColumns, RefTooltipState};
@@ -14,7 +15,7 @@ use eframe::egui;
 use notify::Watcher as _;
 use zeroize::Zeroize;
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
@@ -132,9 +133,32 @@ impl RemoteOp {
     }
 }
 
+/// 任意两个版本中的一个：显示名 + 已解析固定的提交哈希。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DiffRev {
+    name: String,
+    hash: String,
+}
+
 enum DiffBase {
     Commit(CommitInfo),
     Branch { name: String, hash: String },
+    /// 任意两个提交、分支或标签之间的只读比较；`file` 为 Some 时只比较该文件
+    Between { a: DiffRev, b: DiffRev, file: Option<String> },
+}
+
+/// 「比较两个版本」对话框：输入、候选列表与校验错误
+struct CompareDialog {
+    a: String,
+    b: String,
+    /// 非空时只比较该文件（从差异查看器进入）
+    file: Option<String>,
+    error: Option<String>,
+    local: Vec<String>,
+    remote: Vec<String>,
+    tags: Vec<String>,
+    /// 最近提交：(短哈希, 提交信息首行)
+    commits: Vec<(String, String)>,
 }
 
 /// 一条日志/通知（右下角铃铛面板）
@@ -167,6 +191,8 @@ pub enum LogCmd {
     CherryPick(String),
     Revert(String),
     Reset(String, ResetMode),
+    /// 与所选提交比较（打开「比较两个版本」对话框并预填该提交）
+    Compare(String),
 }
 
 /// 日志列表的交互/显示状态（表头、选中行、列宽、悬停气泡、是否还有更多）
@@ -338,6 +364,15 @@ pub struct App {
     after_unlock: Option<PendingAuth>,
     // 日志窗口
     log_window_open: bool,
+    // 任意两个版本比较对话框
+    compare_dialog: Option<CompareDialog>,
+    // 外部编辑器设置
+    ide: ide::Settings,
+    ide_path: PathBuf,
+    /// 自定义编辑器命令弹窗的输入；Some 表示弹窗打开
+    ide_custom: Option<String>,
+    /// 等待确认的差异块还原：(差异块数量, 请求)
+    confirm_discard: Option<(usize, HunkRequest)>,
 }
 
 /// 主密码输入场景
@@ -420,6 +455,11 @@ impl Default for App {
             cred_visible: HashSet::new(),
             pending_auth: None,
             after_unlock: None,
+            compare_dialog: None,
+            ide: ide::Settings::default(),
+            ide_path: ide::default_settings_path(),
+            ide_custom: None,
+            confirm_discard: None,
         }
     }
 }
@@ -748,6 +788,7 @@ impl App {
             egui_ctx: cc.egui_ctx.clone(),
             ..Default::default()
         };
+        app.ide = ide::Settings::load(&app.ide_path);
         // 默认打开当前工作目录；不是 git 仓库就静默失败
         let p = app.open_dir_input.clone();
         if let Ok(git) = Git::open(Path::new(&p)) {
@@ -912,7 +953,7 @@ impl App {
                     }
                 }
             }
-            View::Compare { base: DiffBase::Commit(_), .. } => {}
+            View::Compare { base: DiffBase::Commit(_) | DiffBase::Between { .. }, .. } => {}
             View::Conflict { selected, content } => {
                 // 重新加载当前冲突文件的三方内容；文件已解决则清空选择
                 let still_conflicted = selected.as_ref().is_some_and(|s| self.conflicts.contains(s));
@@ -1072,6 +1113,125 @@ impl App {
             },
             Err(e) => self.log_error(tr!(DiffFailed, e)),
         }
+    }
+
+    /// 打开「比较两个版本」对话框，候选列表来自当前仓库的分支、标签与最近提交。
+    /// 打开比较对话框。`initial` 预填版本 A（从日志行进入时为该提交）；
+    /// `file` 非空时只比较这个文件（从差异查看器的「比较该文件的任意版本…」进入）。
+    fn open_compare_dialog(&mut self, initial: Option<&str>, file: Option<String>) {
+        let Some(git) = &self.git else { return };
+        let local = self.branches.clone();
+        let remote = self.remote_branches.clone();
+        let tags = git.tags().map(|t| t.into_iter().map(|(n, _)| n).collect()).unwrap_or_default();
+        let commits = self
+            .commits
+            .iter()
+            .take(30)
+            .map(|c| (c.short.clone(), c.subject.clone()))
+            .collect();
+        let mut dialog = CompareDialog {
+            a: String::new(),
+            b: if self.current_branch.is_empty() { "HEAD".to_owned() } else { self.current_branch.clone() },
+            file,
+            error: None,
+            local,
+            remote,
+            tags,
+            commits,
+        };
+        if let Some(rev) = initial {
+            // 从日志行进入时，通常想和当前分支比较
+            dialog.a = rev.to_owned();
+        }
+        self.compare_dialog = Some(dialog);
+    }
+
+    /// 解析对话框中的两个版本；成功时切换为两版本比较视图。
+    fn submit_compare(&mut self) {
+        let Some(dialog) = &mut self.compare_dialog else { return };
+        let Some(git) = &self.git else { return };
+        let err = |text: &str| match git.resolve_commit(text.trim()) {
+            Ok(_) => None,
+            Err(e) => Some(tr!(CompareResolveFailed, text.trim(), e)),
+        };
+        let (a_hash, b_hash) = match (git.resolve_commit(dialog.a.trim()), git.resolve_commit(dialog.b.trim())) {
+            (Ok(a), Ok(b)) => (a, b),
+            _ => {
+                dialog.error = Some(
+                    err(&dialog.a)
+                        .or_else(|| err(&dialog.b))
+                        .unwrap_or_else(|| t!(CompareNeedTwo).to_owned()),
+                );
+                return;
+            }
+        };
+        let a = DiffRev { name: dialog.a.trim().to_owned(), hash: a_hash };
+        let b = DiffRev { name: dialog.b.trim().to_owned(), hash: b_hash };
+        let file = dialog.file.clone();
+        self.compare_dialog = None;
+        self.open_between(a, b, file);
+    }
+
+    /// 打开任意两个版本之间的比较视图；`file` 为 Some 时只比较该文件。
+    fn open_between(&mut self, a: DiffRev, b: DiffRev, file: Option<String>) {
+        let Some(git) = &self.git else { return };
+        if let Some(path) = file {
+            let status = if a.hash == b.hash { None } else { git.diff_file(&a.hash, &b.hash, &path).ok().flatten() };
+            let files = match status {
+                Some(f) => vec![f],
+                // 内容相同（或两边都不存在）：单文件视图用 'M' 表示「不变」，两侧内容相同
+                None => {
+                    if !git.file_exists(&a.hash, &path) && !git.file_exists(&b.hash, &path) {
+                        Vec::new()
+                    } else {
+                        vec![CommitFile { path: path.clone(), old_path: None, status: 'M' }]
+                    }
+                }
+            };
+            self.view = View::Compare { base: DiffBase::Between { a, b, file: Some(path) }, files, selected: 0 };
+            return;
+        }
+        if a.hash == b.hash {
+            // 完全相同的提交没有差异，仍显示空列表，便于用户确认结果
+            self.view = View::Compare { base: DiffBase::Between { a, b, file: None }, files: Vec::new(), selected: 0 };
+            return;
+        }
+        match git.diff_files(&a.hash, &b.hash) {
+            Ok(files) => self.view = View::Compare { base: DiffBase::Between { a, b, file: None }, files, selected: 0 },
+            Err(e) => self.log_error(tr!(CompareDiffFailed, a.name, b.name, e)),
+        }
+    }
+
+    /// 执行差异块写入请求。`Discard` 会丢失工作区内容，需先确认。
+    fn apply_hunk_request(&mut self, action: BlockAction, request: HunkRequest) {
+        if action == BlockAction::Discard && self.confirm_discard.is_none() {
+            self.confirm_discard = Some((request.selected.len(), request));
+            return;
+        }
+        self.commit_hunk_request(action, &request);
+    }
+
+    fn commit_hunk_request(&mut self, action: BlockAction, request: &HunkRequest) {
+        let Some(git) = &self.git else { return };
+        match apply_hunks(git, request) {
+            Ok(()) => {
+                let count = request.selected.len();
+                let message = match action {
+                    BlockAction::Stage => tr!(HunkStaged, count),
+                    BlockAction::Unstage => tr!(HunkUnstaged, count),
+                    BlockAction::Discard => tr!(HunkDiscarded, count),
+                };
+                self.log_info(message);
+            }
+            Err(e @ HunkError::Stale) => {
+                self.log_error(e.message());
+            }
+            Err(e) => {
+                self.log_error(tr!(OperationFailed, e.message()));
+            }
+        }
+        // 无论成功还是版本已过期，都重新读取状态与当前差异视图。
+        self.refresh();
     }
 
     fn do_commit(&mut self) {
@@ -2100,6 +2260,62 @@ fn build_branch_tree(names: &[String]) -> Vec<BranchTree> {
     out
 }
 
+/// 版本栏/工具栏的外部编辑器入口：打开工作区中的文件并定位到当前行。
+fn ide_button(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    settings: &ide::Settings,
+    root: &Path,
+    path: &str,
+    line: usize,
+    open_custom: &mut bool,
+) -> Option<Result<String, String>> {
+    let full = root.join(path);
+    ide::menu_button(ui, pal, settings, &full, full.is_file(), line, 0, open_custom)
+}
+
+/// 比较对话框里的一行：标签 + 版本输入框 + 选择候选的菜单。
+fn compare_version_row(ui: &mut egui::Ui, label: &str, dlg: &mut CompareDialog, side: usize, pal: &Palette) {
+    let mut picked: Option<String> = None;
+    ui::form_row(ui, label, pal, |ui| {
+        let target = if side == 0 { &mut dlg.a } else { &mut dlg.b };
+        ui.add(
+            egui::TextEdit::singleline(target)
+                .desired_width(250.0)
+                .hint_text(t!(CompareHint)),
+        );
+        ui.menu_button(t!(ComparePick), |ui| {
+            ui.set_min_width(220.0);
+            let sections: [(&str, Vec<(String, String)>); 4] = [
+                (t!(CompareLocal), dlg.local.iter().map(|n| (n.clone(), n.clone())).collect()),
+                (t!(CompareRemote), dlg.remote.iter().map(|n| (n.clone(), n.clone())).collect()),
+                (t!(CompareTags), dlg.tags.iter().map(|n| (n.clone(), n.clone())).collect()),
+                (
+                    t!(CompareCommits),
+                    dlg.commits.iter().map(|(h, s)| (h.clone(), format!("{h}  {s}"))).collect(),
+                ),
+            ];
+            for (title, items) in sections.into_iter().filter(|(_, items)| !items.is_empty()) {
+                ui.label(egui::RichText::new(title).small().strong().color(pal.muted));
+                for (name, display) in items {
+                    if ui.button(display).clicked() {
+                        picked = Some(name);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+            }
+        });
+    });
+    if let Some(name) = picked {
+        if side == 0 {
+            dlg.a = name;
+        } else {
+            dlg.b = name;
+        }
+    }
+}
+
 /// 侧栏折叠标题：无箭头图标、文字贴最左，点击整行切换展开/收起；返回头部响应（可挂右键菜单）
 fn section_header<R>(
     ui: &mut egui::Ui,
@@ -2982,6 +3198,13 @@ impl eframe::App for App {
                 if ui.button(tr!(RefreshButton, icon::ARROW_CLOCKWISE)).clicked() {
                     self.refresh();
                 }
+                if ui
+                    .button(tr!(CompareRevs, icon::GIT_DIFF))
+                    .on_hover_text(t!(CompareTitle))
+                    .clicked()
+                {
+                    self.open_compare_dialog(None, None);
+                }
                 let before = self.auto_refresh;
                 ui.checkbox(&mut self.auto_refresh, t!(AutoRefresh));
                 if before != self.auto_refresh {
@@ -3263,11 +3486,16 @@ impl eframe::App for App {
         // 冲突标题依赖 op_in_progress，需要在可变借用 self.view 之前算好
         let conflict_title = self.conflict_resolve_title();
         let mut diff_error = None;
+        let mut hunk_request: Option<(BlockAction, HunkRequest)> = None;
+        let mut open_custom_ide = false;
+        let mut ide_result: Option<Result<String, String>> = None;
+        let mut compare_file: Option<String> = None;
         let mut refresh_diff = false;
         // 中央区域
         egui::CentralPanel::default_margins().show(ui, |ui| match &mut self.view {
             View::WorkDiff { path, staged, tree } => {
                 let mut back = false;
+                let open_custom = &mut open_custom_ide;
                 ui.horizontal_wrapped(|ui| {
                     back = ui::back_button(ui, t!(BackToLog), &pal).clicked();
                     let (index, len) = if *tree {
@@ -3287,17 +3515,31 @@ impl eframe::App for App {
                         ui.selectable_value(staged, true, t!(ViewStaged));
                     }
                     refresh_diff = ui.button(icon_text(icon::REFRESH, pal.muted)).on_hover_text(t!(Reload)).clicked();
+                    if let Some(git) = &self.git {
+                        let line = self.diff.target_line().unwrap_or(0);
+                        if let Some(result) = ide_button(ui, &pal, &self.ide, &git.root, path.as_str(), line, open_custom) {
+                            ide_result = Some(result);
+                        }
+                    }
                 });
                 ui.separator();
                 if let Some(git) = &self.git {
                     let entry = self.status.iter().find(|e| e.path == *path);
                     let request = Comparison::work(path, entry, *staged);
-                    diff_error = self.diff.show(ui, git, request, &pal);
+                    let outcome = self.diff.show(ui, git, request, &pal);
+                    diff_error = outcome.error;
+                    if outcome.compare {
+                        compare_file = Some(path.clone());
+                    }
+                    if let Some((action, hunk)) = outcome.hunk {
+                        hunk_request = Some((action, hunk));
+                    }
                 }
                 if back { self.view = View::Log; }
             }
             View::Compare { base, files, selected } => {
                 let mut back = false;
+                let open_custom = &mut open_custom_ide;
                 if let DiffBase::Commit(info) = base {
                     // 顶部栏：返回按钮 + 提交摘要
                     ui.horizontal(|ui| {
@@ -3356,6 +3598,29 @@ impl eframe::App for App {
                         back = ui::back_button(ui, t!(BackToLog), &pal).clicked();
                         refresh_diff = ui.button(icon_text(icon::REFRESH, pal.muted)).on_hover_text(t!(Reload)).clicked();
                         ui.add(egui::Label::new(tr!(WorktreeBranchDiff, name)).truncate());
+                        if let (Some(file), Some(git)) = (files.get(*selected), self.git.as_ref()) {
+                            let path = file.path.clone();
+                            let line = self.diff.target_line().unwrap_or(0);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if let Some(r) = ide_button(ui, &pal, &self.ide, &git.root, &path, line, open_custom) {
+                                    ide_result = Some(r);
+                                }
+                            });
+                        }
+                    });
+                } else if let DiffBase::Between { a, b, .. } = base {
+                    ui.horizontal(|ui| {
+                        back = ui::back_button(ui, t!(BackToLog), &pal).clicked();
+                        ui.add(egui::Label::new(tr!(CompareBetween, a.name, b.name)).truncate());
+                        if let (Some(file), Some(git)) = (files.get(*selected), self.git.as_ref()) {
+                            let path = file.path.clone();
+                            let line = self.diff.target_line().unwrap_or(0);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if let Some(r) = ide_button(ui, &pal, &self.ide, &git.root, &path, line, open_custom) {
+                                    ide_result = Some(r);
+                                }
+                            });
+                        }
                     });
                 }
                 ui.separator();
@@ -3387,6 +3652,8 @@ impl eframe::App for App {
                             ui.weak(match base {
                                 DiffBase::Commit(_) => t!(NoFilesInCommit),
                                 DiffBase::Branch { .. } => t!(NoDiffWithBranch),
+                                DiffBase::Between { file: Some(_), .. } => t!(CompareFileMissingBoth),
+                                DiffBase::Between { .. } => t!(NoDiffBetween),
                             });
                         } else {
                             egui::ScrollArea::vertical()
@@ -3427,13 +3694,32 @@ impl eframe::App for App {
                                 *selected = next;
                             }
                             ui.add(egui::Label::new(&files[*selected].path).truncate());
+                            if matches!(base, DiffBase::Commit(_))
+                                && let Some(git) = self.git.as_ref()
+                            {
+                                let path = files[*selected].path.clone();
+                                let line = self.diff.target_line().unwrap_or(0);
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if let Some(r) = ide_button(ui, &pal, &self.ide, &git.root, &path, line, open_custom) {
+                                        ide_result = Some(r);
+                                    }
+                                });
+                            }
                         });
                         let file = &files[*selected];
                         let request = match base {
                             DiffBase::Commit(info) => Comparison::commit(info, file),
                             DiffBase::Branch { name, hash } => Comparison::branch(name, hash, file),
+                            DiffBase::Between { a, b, .. } => Comparison::between((&a.name, &a.hash), (&b.name, &b.hash), file),
                         };
-                        diff_error = self.diff.show(ui, git, request, &pal);
+                        let outcome = self.diff.show(ui, git, request, &pal);
+                        diff_error = outcome.error;
+                        if outcome.compare {
+                            compare_file = Some(files[*selected].path.clone());
+                        }
+                        if let Some((action, hunk)) = outcome.hunk {
+                            hunk_request = Some((action, hunk));
+                        }
                     }
                 });
                 if back { self.view = View::Log; }
@@ -3551,6 +3837,7 @@ impl eframe::App for App {
                 }
                 match cmd {
                     Some(LogCmd::Open(h)) => self.open_commit(&h),
+                    Some(LogCmd::Compare(h)) => self.open_compare_dialog(Some(&h), None),
                     Some(LogCmd::CherryPick(h)) => {
                         self.git_op(t!(CherryPickDone), |g| g.cherry_pick(&h))
                     }
@@ -3574,9 +3861,157 @@ impl eframe::App for App {
         if let Some(error) = diff_error {
             self.log_error(tr!(DiffFailed, error));
         }
+        if let Some(result) = ide_result {
+            match result {
+                Ok(msg) => self.log_info(msg),
+                Err(e) => self.log_error(e),
+            }
+        }
+        if open_custom_ide {
+            self.ide_custom = Some(
+                self.ide
+                    .custom_command
+                    .clone()
+                    .unwrap_or_else(|| r#"code --goto "{path}:{line}""#.to_owned()),
+            );
+        }
+        if let Some(path) = compare_file {
+            self.open_compare_dialog(None, Some(path));
+        }
+        if let Some((action, request)) = hunk_request {
+            self.apply_hunk_request(action, request);
+        }
         if refresh_diff { self.refresh(); }
         if !matches!(self.view, View::WorkDiff { .. } | View::Compare { .. }) {
             self.diff.invalidate();
+        }
+
+        // 比较两个版本对话框
+        if let Some(mut dlg) = self.compare_dialog.take() {
+            let mut cancelled = false;
+            let mut submitted = false;
+            let modal = ui::dialog_modal(egui::Id::new("dlg_compare_revs"), &pal).show(ui.ctx(), |ui| {
+                ui.set_min_width(460.0);
+                let title = if dlg.file.is_some() { t!(CompareFileTitle) } else { t!(CompareTitle) };
+                ui::dialog_header(ui, icon::GIT_DIFF, pal.accent_blue, title, &pal);
+                if let Some(path) = &dlg.file {
+                    ui::form_row(ui, t!(CompareFileLabel), &pal, |ui| {
+                        ui.add(egui::Label::new(egui::RichText::new(path).monospace().color(pal.text)).truncate());
+                    });
+                    ui.add_space(8.0);
+                }
+                compare_version_row(ui, t!(CompareVersionA), &mut dlg, 0, &pal);
+                ui.add_space(8.0);
+                compare_version_row(ui, t!(CompareVersionB), &mut dlg, 1, &pal);
+                if let Some(err) = &dlg.error {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(err).small().color(pal.diff_del));
+                }
+                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui::dialog_footer(ui, |ui| {
+                    if ui.add(ui::secondary_button(t!(Cancel), &pal)).clicked() {
+                        cancelled = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let can = !dlg.a.trim().is_empty() && !dlg.b.trim().is_empty();
+                        if ui.add_enabled(can, ui::primary_button(t!(Confirm), &pal)).clicked() || (can && enter) {
+                            submitted = true;
+                        }
+                    });
+                });
+            });
+            if modal.should_close() && !submitted {
+                cancelled = true;
+            }
+            if submitted {
+                dlg.error = None;
+                self.compare_dialog = Some(dlg);
+                self.submit_compare();
+            } else if !cancelled {
+                self.compare_dialog = Some(dlg);
+            }
+        }
+
+        // 自定义外部编辑器命令
+        if let Some(mut command) = self.ide_custom.take() {
+            let mut cancelled = false;
+            let mut saved = false;
+            let modal = ui::dialog_modal(egui::Id::new("dlg_ide_custom"), &pal).show(ui.ctx(), |ui| {
+                ui.set_min_width(480.0);
+                ui::dialog_header(ui, icon::FILE_CODE, pal.accent_blue, t!(IdeCustomTitle), &pal);
+                ui::hint(ui, t!(IdeCustomHint), &pal);
+                ui.add_space(6.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut command)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(r#"code --goto "{path}:{line}""#),
+                );
+                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui::dialog_footer(ui, |ui| {
+                    if ui.add(ui::secondary_button(t!(Cancel), &pal)).clicked() {
+                        cancelled = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let can = !command.trim().is_empty();
+                        if ui.add_enabled(can, ui::primary_button(t!(Save), &pal)).clicked() || (can && enter) {
+                            saved = true;
+                        }
+                    });
+                });
+            });
+            if modal.should_close() && !saved {
+                cancelled = true;
+            }
+            if saved {
+                let value = Some(command.clone()).filter(|c| !c.trim().is_empty());
+                match self.ide.save_custom(&self.ide_path, value) {
+                    Ok(()) => self.log_info(t!(IdeCustomSaved)),
+                    Err(e) => {
+                        self.log_error(e);
+                        self.ide_custom = Some(command);
+                    }
+                }
+            } else if !cancelled {
+                self.ide_custom = Some(command);
+            }
+        }
+
+        // 还原差异块确认（丢弃工作区内容不可撤销）
+        if let Some((count, request)) = self.confirm_discard.take() {
+            let mut confirmed = false;
+            let mut cancelled = false;
+            let path = request.comparison.paths[1].clone();
+            let all = count >= request.changes.len() && !request.changes.is_empty();
+            let modal = ui::dialog_modal(egui::Id::new("dlg_discard_hunk"), &pal).show(ui.ctx(), |ui| {
+                ui.set_min_width(420.0);
+                ui::dialog_header(ui, icon::WARNING, pal.diff_del, t!(ConfirmDiscardHunkTitle), &pal);
+                let body = if all {
+                    tr!(ConfirmDiscardHunkAllBody, count)
+                } else {
+                    tr!(ConfirmDiscardHunkBody, count)
+                };
+                ui.label(egui::RichText::new(body).color(pal.text));
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(path).monospace().small().color(pal.muted));
+                ui::dialog_footer(ui, |ui| {
+                    if ui.add(ui::secondary_button(t!(Cancel), &pal)).clicked() {
+                        cancelled = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(ui::danger_button(t!(ConfirmDiscardButton), &pal)).clicked() {
+                            confirmed = true;
+                        }
+                    });
+                });
+            });
+            if modal.should_close() && !confirmed {
+                cancelled = true;
+            }
+            if confirmed {
+                self.commit_hunk_request(BlockAction::Discard, &request);
+            } else if !cancelled {
+                self.confirm_discard = Some((count, request));
+            }
         }
 
         // 分支新建 / 重命名对话框

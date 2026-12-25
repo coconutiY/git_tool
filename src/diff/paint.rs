@@ -2,7 +2,9 @@ use super::highlight::Highlight;
 use super::layout::{Cell, Mode};
 use super::model::{Document, File};
 use super::{Screen, Selection};
-use crate::{theme::Palette, tr};
+use crate::git::{BlockAction, Comparison, WorkKind};
+use crate::theme::Palette;
+use crate::tr;
 use eframe::egui::{self, Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Vec2, pos2, vec2};
 use egui::text::{CCursor, LayoutJob, TextFormat};
 use similar::DiffTag;
@@ -95,7 +97,15 @@ impl<'a> RowText<'a> {
 }
 
 impl Screen {
-    pub(super) fn paint(&mut self, ui: &mut egui::Ui, doc: &Document, syntax: &[Highlight; 2], pal: &Palette) -> bool {
+    pub(super) fn paint(
+        &mut self,
+        ui: &mut egui::Ui,
+        doc: &Document,
+        syntax: &[Highlight; 2],
+        pal: &Palette,
+        pair: &Comparison,
+        allow_hunks: bool,
+    ) -> bool {
         let available = ui.available_size();
         if available.x < 70.0 || available.y < 40.0 { return false; }
         let (rect, _) = ui.allocate_exact_size(available, Sense::hover());
@@ -117,7 +127,7 @@ impl Screen {
             let side = pane.lane;
             let columns = if unified { doc.files[0].columns.max(doc.files[1].columns) } else { doc.files[side].columns };
             self.width[side] = self.width[side].max(columns as f32 * char_w + 20.0);
-            expand |= self.interact(ui, pane, doc, syntax, pal);
+            expand |= self.interact(ui, pane, doc, syntax, pal, pair, allow_hunks);
         }
         for pane in &panes {
             self.draw_rows(ui.painter(), pane, doc, syntax, pal);
@@ -138,7 +148,16 @@ impl Screen {
         self.y[1-side] = (self.layout.map(side, y + anchor) - anchor).clamp(0.0, limit(1-side));
     }
 
-    fn interact(&mut self, ui: &mut egui::Ui, pane: &Pane, doc: &Document, syntax: &[Highlight; 2], pal: &Palette) -> bool {
+    fn interact(
+        &mut self,
+        ui: &mut egui::Ui,
+        pane: &Pane,
+        doc: &Document,
+        syntax: &[Highlight; 2],
+        pal: &Palette,
+        pair: &Comparison,
+        allow_hunks: bool,
+    ) -> bool {
         let lane = pane.lane;
         let resp = ui.interact(pane.body, ui.id().with(("diff-body", lane)), Sense::click_and_drag());
         let page = pane.page();
@@ -169,6 +188,51 @@ impl Screen {
             }
         }
         let pointer = resp.interact_pointer_pos();
+        if allow_hunks {
+            // 右键菜单针对按下位置所在的差异块；菜单打开期间保留该目标
+            if resp.secondary_clicked() && let Some(pos) = pointer {
+                let row = ((pos.y - pane.body.top()) / pane.row_h + self.y[lane]).floor().max(0.0) as usize;
+                let index = self.layout.block_at(lane, row);
+                self.menu_target = doc.changes.iter().position(|&block| block == index);
+            }
+            resp.context_menu(|ui| {
+                if let Some(change) = self.menu_target.filter(|&c| c < doc.changes.len()) {
+                    let index = doc.changes[change];
+                    let tag = doc.blocks[index].tag;
+                    let (sign, color) = if self.layout.mode == Mode::Unified && tag == DiffTag::Replace {
+                        // 单栏模式区分旧侧（删除）和新侧（插入）的显示位置，标签统一为变化
+                        ("~", tint(DiffTag::Replace, pal))
+                    } else {
+                        match tag {
+                            DiffTag::Insert => ("+", tint(tag, pal)),
+                            DiffTag::Delete => ("−", tint(tag, pal)),
+                            _ => ("~", tint(tag, pal)),
+                        }
+                    };
+                    ui.label(egui::RichText::new(format!("{sign} {}", tr!(DiffCount, change + 1, doc.changes.len()))).monospace().color(color));
+                    ui.separator();
+                    match pair.work {
+                        Some(WorkKind::Unstaged) => {
+                            if ui.button(tr!(HunkStageAt, change + 1)).clicked() {
+                                self.requested = Some((BlockAction::Stage, Some(change)));
+                                ui.close();
+                            }
+                            if ui.button(crate::ui::danger_text(tr!(HunkDiscardAt, change + 1), pal)).clicked() {
+                                self.requested = Some((BlockAction::Discard, Some(change)));
+                                ui.close();
+                            }
+                        }
+                        Some(WorkKind::Staged) => {
+                            if ui.button(tr!(HunkUnstageAt, change + 1)).clicked() {
+                                self.requested = Some((BlockAction::Unstage, Some(change)));
+                                ui.close();
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            });
+        }
         if let Some(pos) = pointer && resp.dragged() {
             let delta = pos - pane.body.clamp(pos);
             if delta != Vec2::ZERO {

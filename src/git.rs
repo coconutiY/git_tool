@@ -1,8 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod hunk;
 mod snapshot;
-pub use snapshot::{Comparison, Snapshot, Version};
+pub use hunk::{BlockAction, Hunk, HunkError, HunkRequest, apply_hunks};
+pub use snapshot::{Comparison, Snapshot, Version, WorkKind, redact_text};
 
 /// 当前可执行文件路径（用作 GIT_ASKPASS）
 pub fn askpass_exe() -> String {
@@ -152,6 +154,33 @@ impl Git {
             cmd.env(k, v);
         }
         cmd.output().map_err(|e| crate::tr!(GitExecFailed, e))
+    }
+
+    /// 从标准输入向 git 子进程写入数据（按块写入暂存区时生成 blob）。
+    pub(crate) fn output_with_input(
+        &self,
+        args: &[&str],
+        input: &[u8],
+    ) -> Result<std::process::Output, String> {
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut cmd = Command::new("git");
+        cmd.arg("-C")
+            .arg(&self.root)
+            .args(["-c", "core.quotepath=false"])
+            .args(args)
+            .env("GIT_EDITOR", "true")
+            .env("GIT_SEQUENCE_EDITOR", "true")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| crate::tr!(GitExecFailed, e))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            // 子进程提前退出时写入会失败，结果以退出状态为准。
+            let _ = stdin.write_all(input);
+        }
+        child.wait_with_output().map_err(|e| crate::tr!(GitExecFailed, e))
     }
 
     fn cmd(&self, args: &[&str]) -> Result<String, String> {
@@ -617,6 +646,57 @@ impl Git {
         Ok((hash.to_owned(), parse_name_status(&raw)?))
     }
 
+    /// 列出任意两个版本之间的变更文件；两个版本都已固定为提交哈希。
+    pub fn diff_files(&self, a: &str, b: &str) -> Result<Vec<CommitFile>, String> {
+        let raw = self.cmd(&["diff", "--no-ext-diff", "--name-status", "-z", "-M", a, b, "--"])?;
+        parse_name_status(&raw)
+    }
+
+    /// 单个文件在两个版本之间的状态；内容相同时返回 None（调用方用 `file_exists` 区分「相同」与「两边都不存在」）。
+    pub fn diff_file(&self, a: &str, b: &str, path: &str) -> Result<Option<CommitFile>, String> {
+        // `:(literal)` 防止文件名里的 `*`、`?`、`[` 被当成 pathspec 通配符
+        let spec = format!(":(literal){path}");
+        let raw = self.cmd(&["diff", "--no-ext-diff", "--name-status", "-z", "-M", a, b, "--", &spec])?;
+        Ok(parse_name_status(&raw)?.into_iter().next())
+    }
+
+    /// 某个版本中是否存在该路径的文件。
+    pub fn file_exists(&self, rev: &str, path: &str) -> bool {
+        let spec = format!("{rev}:{path}");
+        self.output(&["cat-file", "-e", &spec], &[]).map(|o| o.status.success()).unwrap_or(false)
+    }
+
+    /// 把提交、分支、标签或任意 revision 表达式解析为完整提交哈希。
+    pub fn resolve_commit(&self, rev: &str) -> Result<String, String> {
+        let out = self.cmd(&["rev-parse", "--verify", "--end-of-options", &format!("{rev}^{{commit}}")])?;
+        let hash = out.trim();
+        if hash.len() >= 7 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            Ok(hash.to_owned())
+        } else {
+            Err(crate::tr!(GitParseCommitFailed, out))
+        }
+    }
+
+    /// 标签列表（名称与指向的提交哈希，附注标签已解引用）。
+    pub fn tags(&self) -> Result<Vec<(String, String)>, String> {
+        let raw = self.cmd(&[
+            "for-each-ref",
+            "--format=%(refname:lstrip=2)%1f%(objectname)%1f%(*objectname)",
+            "refs/tags",
+        ])?;
+        let mut out = Vec::new();
+        for line in raw.lines() {
+            let parts: Vec<&str> = line.split('\x1f').collect();
+            if parts.len() < 3 || parts[0].is_empty() {
+                continue;
+            }
+            let target = if parts[2].is_empty() { parts[1] } else { parts[2] };
+            out.push((parts[0].to_owned(), target.to_owned()));
+        }
+        out.sort();
+        Ok(out)
+    }
+
     /// 在指定路径检出某分支的附加工作树
     pub fn worktree_add(&self, path: &str, branch: &str) -> Result<String, String> {
         self.cmd(&["worktree", "add", path, branch])
@@ -911,10 +991,11 @@ fn parse_name_status(raw: &str) -> Result<Vec<CommitFile>, String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) mod git_test_support {
+    use std::process::Command;
 
-    fn scratch_repo(name: &str) -> std::path::PathBuf {
+    /// 新建临时测试仓库：两次提交后的干净工作区。
+    pub fn scratch_repo(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("git_tool_test_{}_{}", name, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -933,6 +1014,12 @@ mod tests {
         run(&["commit", "-qm", "first commit"]);
         dir
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::git_test_support::scratch_repo;
+    use super::*;
 
     #[test]
     fn status_parses_modified_deleted_untracked_and_spaces() {
@@ -1469,6 +1556,82 @@ mod tests {
         let out = Command::new("git").arg("-C").arg(&bare).args(["branch", "--list"]).output().unwrap();
         let txt = String::from_utf8_lossy(&out.stdout);
         assert!(txt.contains("topic"), "{txt}");
+    }
+
+    #[test]
+    fn compare_between_resolves_revisions_lists_files_and_tags() {
+        let dir = scratch_repo("between");
+        let git = Git::open(&dir).unwrap();
+        let root = git.log(10).unwrap()[0].hash.clone();
+        git.create_branch_at("topic", "master").unwrap();
+        git.checkout("topic").unwrap();
+        std::fs::write(dir.join("keep.txt"), "topic\n").unwrap();
+        git.commit("topic change", &["keep.txt".into()]).unwrap();
+        let tip = git.log(10).unwrap()[0].hash.clone();
+        git.checkout("master").unwrap();
+        git.cmd(&["tag", "v0.1", &root]).unwrap();
+        git.cmd(&["tag", "-a", "v1.0", "-m", "release", &tip]).unwrap();
+
+        // 分支、标签与提交都可解析为固定的完整哈希
+        assert_eq!(git.resolve_commit("topic").unwrap(), tip);
+        assert_eq!(git.resolve_commit("v1.0").unwrap(), tip);
+        assert_eq!(git.resolve_commit("v0.1").unwrap(), root);
+        assert_eq!(git.resolve_commit(&tip[..7]).unwrap(), tip);
+        assert!(git.resolve_commit("no-such-rev").is_err());
+
+        let tags = git.tags().unwrap();
+        assert!(tags.contains(&("v0.1".into(), root.clone())), "{tags:?}");
+        assert!(tags.contains(&("v1.0".into(), tip.clone())), "{tags:?}");
+
+        // 任意两个版本之间的文件列表与只读比较
+        let files = git.diff_files(&root, &tip).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!((files[0].path.as_str(), files[0].status), ("keep.txt", 'M'));
+        let pair = Comparison::between(("v0.1", &root), ("v1.0", &tip), &files[0]);
+        assert!(pair.work.is_none(), "任意版本比较必须只读");
+        assert_eq!(texts(&git, &pair), [Some("hello\n".into()), Some("topic\n".into())]);
+        assert!(git.diff_files(&tip, &tip).unwrap().is_empty());
+
+        // 单文件比较：只返回该路径的状态；相同内容没有状态，缺失由 file_exists 区分
+        let single = git.diff_file(&root, &tip, "keep.txt").unwrap().unwrap();
+        assert_eq!((single.path.as_str(), single.status), ("keep.txt", 'M'));
+        assert!(git.diff_file(&root, &tip, "sub dir/中文 名.txt").unwrap().is_none());
+        assert!(git.diff_file(&root, &root, "keep.txt").unwrap().is_none());
+        assert!(git.file_exists(&root, "keep.txt"));
+        assert!(!git.file_exists(&root, "missing.txt"));
+        assert!(git.diff_file(&root, &tip, "missing.txt").unwrap().is_none());
+        // 名称是另一文件前缀时不会串到别的文件
+        std::fs::write(dir.join("keep.txt.bak"), "bak\n").unwrap();
+        git.cmd(&["add", "keep.txt.bak"]).unwrap();
+        git.cmd(&["commit", "-qm", "bak"]).unwrap();
+        let bak = git.resolve_commit("HEAD").unwrap();
+        assert!(git.diff_file(&root, &bak, "keep.txt").unwrap().is_none());
+        assert_eq!(git.diff_file(&root, &bak, "keep.txt.bak").unwrap().unwrap().status, 'A');
+    }
+
+    #[test]
+    fn read_only_snapshots_are_redacted_but_raw_keeps_original() {
+        let dir = scratch_repo("redact");
+        let git = Git::open(&dir).unwrap();
+        let path = "keep.txt";
+        let url = "https://user:secret@github.com/a.git\r\n";
+        // 暂存区保留带凭据的 URL，工作区改成别的内容：比较读取的是暂存区一侧
+        git.cmd(&["update-index", "--add", "--cacheinfo", &format!("100644,{},keep.txt", blob_sha(&git, url.as_bytes()))]).unwrap();
+        std::fs::write(dir.join(path), "changed\r\n").unwrap();
+        let entries = git.status().unwrap();
+        let pair = Comparison::work(path, entries.iter().find(|e| e.path == path), false);
+        let read = pair.read(&git).unwrap();
+        assert_eq!(read[0], Snapshot::Text("https://user:***@github.com/a.git\r\n".into()));
+        // 原文保留凭据与 CRLF，写入校验不能用脱敏文本
+        let raw = pair.read_raw(&git).unwrap();
+        assert_eq!(raw[0], Snapshot::Text(url.into()));
+        assert_ne!(read[0], raw[0]);
+    }
+
+    fn blob_sha(git: &Git, bytes: &[u8]) -> String {
+        let out = git.output_with_input(&["hash-object", "-w", "--stdin"], bytes).unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
 
     #[test]

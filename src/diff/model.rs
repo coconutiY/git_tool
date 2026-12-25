@@ -76,13 +76,24 @@ pub struct Document {
     pub binary: bool,
     pub blocks: Vec<Block>,
     pub changes: Vec<usize>,
+    /// 计算差异时读取的两侧原文（未脱敏）；写入前用它做版本校验，避免把脱敏文本写回。
+    pub raw: [Snapshot; 2],
 }
 
 impl Document {
+    #[cfg(test)]
     pub fn build(snapshots: [Snapshot; 2], preview: bool, ignore_space: bool) -> Self {
+        let raw = snapshots.clone();
+        Self::build_with_raw(snapshots, raw, preview, ignore_space)
+    }
+
+    /// `display` 是界面展示的快照（已脱敏），`raw` 是未脱敏的原文（写入前做版本校验）。
+    /// 脱敏逐行进行、不改变行数，因此两者共用同一套行号与差异块范围。
+    pub fn build_with_raw(display: [Snapshot; 2], raw: [Snapshot; 2], preview: bool, ignore_space: bool) -> Self {
+        let snapshots = display;
         let binary = snapshots.iter().any(|s| matches!(s, Snapshot::Binary));
         let files = snapshots.map(File::load);
-        let mut doc = Self { files, binary, blocks: Vec::new(), changes: Vec::new() };
+        let mut doc = Self { files, binary, blocks: Vec::new(), changes: Vec::new(), raw };
         if binary { return doc; }
         if preview {
             doc.blocks.push(Block { tag: DiffTag::Equal, lines: [0..0, 0..doc.files[1].len()] });
@@ -141,6 +152,13 @@ impl Document {
             doc.blocks.push(Block { tag, lines: [old, new] });
         }
         doc
+    }
+}
+
+impl Document {
+    /// 供按差异块写入使用的块列表（仅行范围，不含行内变化）。
+    pub fn hunks(&self) -> Vec<crate::git::Hunk> {
+        self.blocks.iter().map(|b| crate::git::Hunk { old: b.lines[0].clone(), new: b.lines[1].clone() }).collect()
     }
 }
 
