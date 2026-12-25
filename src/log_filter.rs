@@ -218,23 +218,31 @@ pub fn collect_authors(commits: &[Commit]) -> Vec<String> {
 /// 从提交改动的文件路径中提取候选路径（文件自身及其所有父目录）：
 /// `src/app.rs` 产生 `src` 与 `src/app.rs`，`Cargo.toml` 产生 `Cargo.toml`。
 pub fn collect_paths(commits: &[Commit]) -> Vec<String> {
+    let files: Vec<String> = commits.iter().flat_map(|c| c.files.iter().cloned()).collect();
+    collect_paths_from_files(&files)
+}
+
+/// 与 `collect_paths` 相同，但输入是路径字符串列表（供从 Git 一次性取得的全量元数据使用）。
+pub fn collect_paths_from_files(files: &[String]) -> Vec<String> {
     let mut set: HashSet<String> = HashSet::new();
-    for c in commits {
-        for f in &c.files {
-            let mut cur = f.as_str();
-            set.insert(cur.to_string());
-            while let Some(idx) = cur.rfind('/') {
-                cur = &cur[..idx];
-                if cur.is_empty() {
-                    break;
-                }
-                set.insert(cur.to_string());
-            }
-        }
+    for f in files {
+        collect_path_ancestors(f, &mut set);
     }
     let mut out: Vec<String> = set.into_iter().collect();
     out.sort();
     out
+}
+
+fn collect_path_ancestors(file: &str, set: &mut HashSet<String>) {
+    let mut cur = file;
+    set.insert(cur.to_string());
+    while let Some(idx) = cur.rfind('/') {
+        cur = &cur[..idx];
+        if cur.is_empty() {
+            break;
+        }
+        set.insert(cur.to_string());
+    }
 }
 
 /// 提交日志搜索框的状态

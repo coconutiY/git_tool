@@ -389,6 +389,45 @@ impl Git {
         let args: Vec<String> = refs.to_vec();
         self.log_with_args(&args, skip, limit)
     }
+    /// 全部可达提交的作者与改动路径（用于筛选下拉的完整候选集，不受分页 500 条限制）。
+    ///
+    /// 不取提交说明、时间与引用，只拿筛选需要的两个字段，输出比完整日志小。
+    /// 返回 `(authors, files)`：作者去重排序；文件路径为各提交改动文件的并集（未去重，交由
+    /// `collect_paths` 提取父目录）。
+    pub fn filter_meta(&self, revs: &[String]) -> Result<(Vec<String>, Vec<String>), String> {
+        let mut args: Vec<String> = vec!["log".to_string(), "--format=%x1e%an".to_string()];
+        args.push("--name-only".to_string());
+        args.push("-z".to_string());
+        if revs.is_empty() {
+            args.push("--branches".to_string());
+            args.push("--remotes".to_string());
+            args.push("HEAD".to_string());
+        } else {
+            args.extend(revs.iter().cloned());
+        }
+        args.push("--".to_string());
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let raw = self.cmd(&arg_refs)?;
+        let mut authors: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut files: Vec<String> = Vec::new();
+        for rec in raw.split('\x1e').filter(|r| !r.is_empty()) {
+            // 每条记录以作者名开头，后面是 \0 分隔的改动路径；记录开头带一个换行（`%x1e` 后紧接 `%an`，
+            // `--name-only -z` 在作者名后输出 `\0` 再换行接第一个路径）。
+            let mut parts = rec.split('\0');
+            if let Some(author) = parts.next().map(str::trim).filter(|a| !a.is_empty()) {
+                authors.insert(author.to_string());
+            }
+            files.extend(
+                parts
+                    .map(|p| p.trim_start_matches(['\r', '\n']))
+                    .filter(|p| !p.is_empty())
+                    .map(|p| p.replace('\\', "/")),
+            );
+        }
+        let mut authors: Vec<String> = authors.into_iter().collect();
+        authors.sort_by_key(|a| a.to_lowercase());
+        Ok((authors, files))
+    }
 
     #[allow(dead_code)]
     fn log_with(&self, revs: &[&str], skip: Option<usize>, limit: Option<usize>) -> Result<Vec<Commit>, String> {
@@ -2106,5 +2145,39 @@ mod tests {
         for bad in ["", "   ", "-option", "--help", "has space", "a..b", "x.lock", "bad~1", "bad:name", "bad?name", "HEAD"] {
             assert!(git.validate_branch_name(bad).is_err(), "{bad:?} should be rejected");
         }
+    }
+
+    #[test]
+    fn filter_meta_lists_authors_and_files_across_branches() {
+        let dir = scratch_repo("filter_meta");
+        let git = Git::open(&dir).unwrap();
+        let author = |name: &str| {
+            vec![
+                ("GIT_AUTHOR_NAME".to_string(), name.to_string()),
+                ("GIT_AUTHOR_EMAIL".to_string(), format!("{name}@t.com")),
+                ("GIT_COMMITTER_NAME".to_string(), name.to_string()),
+                ("GIT_COMMITTER_EMAIL".to_string(), format!("{name}@t.com")),
+            ]
+        };
+        git.cmd_env(&["checkout", "-qb", "feature"], &[]).unwrap();
+        std::fs::write(dir.join("feature.txt"), "f\n").unwrap();
+        git.stage(&["feature.txt".into()]).unwrap();
+        git.cmd_env(&["commit", "-q", "-m", "feature"], &author("alice")).unwrap();
+        git.cmd_env(&["checkout", "-q", "master"], &[]).unwrap();
+        std::fs::write(dir.join("main.txt"), "m\n").unwrap();
+        git.stage(&["main.txt".into()]).unwrap();
+        git.cmd_env(&["commit", "-q", "-m", "main"], &author("bob")).unwrap();
+
+        // 默认范围：所有分支的作者与改动文件都进入候选
+        let (authors, files) = git.filter_meta(&[]).unwrap();
+        assert_eq!(authors, vec!["alice", "bob", "tester"], "{authors:?}");
+        for f in ["keep.txt", "sub dir/中文 名.txt", "feature.txt", "main.txt"] {
+            assert!(files.iter().any(|p| p == f), "missing {f}: {files:?}");
+        }
+        // 只看某个分支范围时，只包含该分支可达提交的作者与文件
+        let (authors, files) = git.filter_meta(&["feature".into()]).unwrap();
+        assert_eq!(authors, vec!["alice", "tester"], "{authors:?}");
+        assert!(files.iter().any(|p| p == "feature.txt"), "{files:?}");
+        assert!(!files.iter().any(|p| p == "main.txt"), "{files:?}");
     }
 }

@@ -109,6 +109,8 @@ struct RefreshSnapshot {
     branch_files: Option<Result<(String, Vec<crate::git::CommitFile>), String>>,
     /// 冲突解决视图需要重新读取当前文件的三方内容
     conflict_content: Option<ConflictContent>,
+    /// 全量作者与改动路径（筛选下拉候选，不受分页 500 条限制）
+    filter_meta: (Vec<String>, Vec<String>),
 }
 
 /// 「管理远程」窗口里的编辑状态
@@ -282,13 +284,16 @@ enum CalEndpoint {
 }
 
 impl FilterOptions {
-    /// 刷新选项列表（仓库数据变化后调用）
+    /// 刷新选项列表（仓库数据变化后调用）。
+    /// `authors` / `files` 来自 Git 全量查询；为空时回退到已加载提交里收集（例如切换仓库前的占位状态）。
     fn refresh(
         &mut self,
         commits: &[Commit],
         current_branch: &str,
         local: &[String],
         remote: &[String],
+        authors: Option<&[String]>,
+        files: Option<&[String]>,
     ) {
         self.head_branch = if current_branch.is_empty() {
             None
@@ -303,8 +308,14 @@ impl FilterOptions {
         rs.sort();
         rs.dedup();
         self.remote_branches = rs;
-        self.authors = collect_authors(commits);
-        self.paths = collect_paths(commits);
+        self.authors = match authors {
+            Some(a) if !a.is_empty() => a.to_vec(),
+            _ => collect_authors(commits),
+        };
+        self.paths = match files {
+            Some(f) if !f.is_empty() => crate::log_filter::collect_paths_from_files(f),
+            _ => collect_paths(commits),
+        };
     }
 }
 
@@ -404,6 +415,9 @@ pub struct App {
     /// 后台刷新：(请求序号, 结果通道)。序号用于丢弃过期的刷新结果（切换仓库或有新请求时）。
     refresh_rx: Option<(u64, Receiver<RefreshSnapshot>)>,
     refresh_seq: u64,
+    /// 后台刷新拿到的全量作者与改动路径（用于筛选下拉候选）
+    filter_authors: Vec<String>,
+    filter_files: Vec<String>,
     /// 刷新进行中时只保留最新一次请求，等当前刷新结束再补跑
     refresh_pending: bool,
     /// `git_op` 之后需要在新状态到达时检查是否退出冲突视图
@@ -500,6 +514,8 @@ impl Default for App {
             refresh_seq: 0,
             refresh_pending: false,
             exit_conflict_after_refresh: false,
+            filter_authors: Vec::new(),
+            filter_files: Vec::new(),
         }
     }
 }
@@ -973,6 +989,7 @@ impl App {
             _ => None,
         };
         let (tx, rx) = std::sync::mpsc::channel();
+        let revs_for_filter = revs.clone();
         std::thread::spawn(move || {
             let status = git.status();
             let commits = if revs.is_empty() {
@@ -987,6 +1004,7 @@ impl App {
             let ls_files = git.ls_files().unwrap_or_default();
             let branch_files = branch_view.as_deref().map(|name| git.branch_files(name));
             let conflict_content = conflict_path.as_deref().map(|p| git.conflict_content(p).unwrap_or_default());
+            let filter_meta = git.filter_meta(&revs_for_filter).unwrap_or_default();
             let _ = tx.send(RefreshSnapshot {
                 status,
                 commits,
@@ -997,6 +1015,7 @@ impl App {
                 ls_files,
                 branch_files,
                 conflict_content,
+                filter_meta,
             });
         });
         self.refresh_rx = Some((seq, rx));
@@ -1064,6 +1083,8 @@ impl App {
         self.remote_branches = snapshot.remote_branches;
         self.remotes = snapshot.remotes;
         self.op_in_progress = snapshot.op_in_progress;
+        self.filter_authors = snapshot.filter_meta.0;
+        self.filter_files = snapshot.filter_meta.1;
         // 文件树 = 跟踪文件 + 未跟踪文件
         let mut files = snapshot.ls_files;
         for e in &self.status {
@@ -1207,6 +1228,8 @@ impl App {
             &self.current_branch,
             &self.branches,
             &self.remote_branches,
+            Some(&self.filter_authors),
+            Some(&self.filter_files),
         );
         // 丢掉已不存在的选项，避免界面上看不到的筛选条件继续生效
         let opts = &self.filter_opts;
