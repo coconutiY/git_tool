@@ -1,7 +1,7 @@
 use crate::diff;
 use crate::git::{
     BlockAction, Comparison, Commit, CommitFile, CommitInfo, ConflictContent, Git, HunkError, HunkRequest,
-    OpKind, ResetMode, ResolveChoice, StatusEntry, apply_hunks,
+    MergeMode, OpKind, ResetMode, ResolveChoice, StatusEntry, apply_hunks,
 };
 use crate::ide;
 use crate::graph::GraphRow;
@@ -144,6 +144,13 @@ enum BranchDialog {
     Rename { old: String, name: String },
 }
 
+/// 合并到当前分支对话框
+struct MergeDialog {
+    target: String,
+    target_label: String,
+    mode: MergeMode,
+}
+
 /// 需要凭证的远程操作
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RemoteOp {
@@ -221,6 +228,8 @@ pub enum LogCmd {
     Reset(String, ResetMode),
     /// 与所选提交比较（打开「比较两个版本」对话框并预填该提交）
     Compare(String),
+    /// 把所选提交合并到当前分支
+    Merge(String),
 }
 
 /// 日志列表的交互/显示状态（表头、选中行、列宽、悬停气泡、是否还有更多）
@@ -422,6 +431,7 @@ pub struct App {
     refresh_pending: bool,
     /// `git_op` 之后需要在新状态到达时检查是否退出冲突视图
     exit_conflict_after_refresh: bool,
+    merge_dialog: Option<MergeDialog>,
 }
 
 /// 主密码输入场景
@@ -514,6 +524,7 @@ impl Default for App {
             refresh_seq: 0,
             refresh_pending: false,
             exit_conflict_after_refresh: false,
+            merge_dialog: None,
             filter_authors: Vec::new(),
             filter_files: Vec::new(),
         }
@@ -959,6 +970,7 @@ impl App {
                 self.checked.clear();
                 self.confirm_reset = None;
                 self.confirm_discard_file = None;
+                self.merge_dialog = None;
                 self.start_watcher();
                 self.refresh();
                 self.persist_settings();
@@ -1513,6 +1525,32 @@ impl App {
             }
             Err(e) => self.log_error(tr!(ResolveConflictFailed, e)),
         }
+    }
+
+    /// 打开「合并到当前分支」对话框
+    fn open_merge_dialog(&mut self, target: &str, label: Option<&str>) {
+        if self.current_branch.is_empty() {
+            self.log_error(t!(OperationFailed));
+            return;
+        }
+        self.merge_dialog = Some(MergeDialog {
+            target: target.to_string(),
+            target_label: label.unwrap_or(target).to_string(),
+            mode: MergeMode::Default,
+        });
+    }
+
+    /// 执行合并（失败时保留冲突状态并刷新，让冲突解决界面出现）
+    fn do_merge(&mut self, target: String, mode: MergeMode) {
+        let Some(git) = &self.git else { return };
+        let current = self.current_branch.clone();
+        match git.merge_with(&target, mode) {
+            Ok(_) => self.log_info(tr!(MergeDone, target)),
+            Err(e) => self.log_error(tr!(MergeFailed, e)),
+        }
+        let _ = current;
+        self.exit_conflict_after_refresh = true;
+        self.refresh();
     }
 }
 
@@ -2644,6 +2682,10 @@ fn branch_row(ui: &mut egui::Ui, display: &str, b: &str, is_cur: bool, pal: &Pal
             menu_action = Some(1);
             ui.close();
         }
+        if !is_cur && ui.button(t!(MenuMergeIntoCurrent)).clicked() {
+            menu_action = Some(9);
+            ui.close();
+        }
         ui.separator();
         if ui.button(t!(ShowDiffWithWorktree)).clicked() {
             menu_action = Some(2);
@@ -2713,6 +2755,7 @@ fn branch_row(ui: &mut egui::Ui, display: &str, b: &str, is_cur: bool, pal: &Pal
             Some(8) => {
                 app.git_op(&tr!(SwitchedTo, b), |g| g.checkout(b));
             }
+            Some(9) => app.open_merge_dialog(b, None),
             _ => {}
         }
     });
@@ -2761,6 +2804,10 @@ fn draw_branch_tree(
                             app.git_op(&tr!(SwitchedTo, local), |g| {
                                 g.checkout_remote_branch(b).map(|_| ())
                             });
+                            ui.close();
+                        }
+                        if ui.button(t!(MenuMergeIntoCurrent)).clicked() {
+                            app.open_merge_dialog(b, None);
                             ui.close();
                         }
                     });
@@ -4278,6 +4325,7 @@ impl eframe::App for App {
                 match cmd {
                     Some(LogCmd::Open(h)) => self.open_commit(&h),
                     Some(LogCmd::Compare(h)) => self.open_compare_dialog(Some(&h), None),
+                    Some(LogCmd::Merge(h)) => self.open_merge_dialog(&h, Some(&h)),
                     Some(LogCmd::CherryPick(h)) => {
                         self.git_op(t!(CherryPickDone), |g| g.cherry_pick(&h))
                     }
@@ -4789,6 +4837,59 @@ impl eframe::App for App {
                 self.submit_auth();
             } else {
                 self.pending_auth = Some(auth);
+            }
+        }
+
+        // 合并对话框
+        if let Some(mut dlg) = self.merge_dialog.take() {
+            let mut cancelled = false;
+            let mut submitted = false;
+            let modal = ui::dialog_modal(egui::Id::new("dlg_merge"), &pal).show(ui.ctx(), |ui| {
+                ui.set_min_width(400.0);
+                ui::dialog_header(ui, icon::GIT_MERGE, pal.accent_blue, t!(MergeDialogTitle), &pal);
+                ui::form_row(ui, t!(MergeTargetLabel), &pal, |ui| {
+                    ui.label(egui::RichText::new(&dlg.target_label).monospace().color(pal.text));
+                });
+                ui.add_space(6.0);
+                ui::form_row(ui, t!(MergeModeLabel), &pal, |ui| {
+                    egui::ComboBox::from_id_salt("merge_mode")
+                        .selected_text(match dlg.mode {
+                            MergeMode::Default => t!(MergeModeDefault),
+                            MergeMode::FfOnly => t!(MergeModeFfOnly),
+                            MergeMode::NoFf => t!(MergeModeNoFf),
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut dlg.mode, MergeMode::Default, t!(MergeModeDefault));
+                            ui.selectable_value(&mut dlg.mode, MergeMode::FfOnly, t!(MergeModeFfOnly));
+                            ui.selectable_value(&mut dlg.mode, MergeMode::NoFf, t!(MergeModeNoFf));
+                        });
+                });
+                ui.add_space(8.0);
+                ui::hint(
+                    ui,
+                    tr!(MergeInto, dlg.target_label, self.current_branch),
+                    &pal,
+                );
+                ui::dialog_footer(ui, |ui| {
+                    if ui.add(ui::secondary_button(t!(Cancel), &pal)).clicked() {
+                        cancelled = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(ui::primary_button(t!(Confirm), &pal)).clicked() {
+                            submitted = true;
+                        }
+                    });
+                });
+            });
+            if modal.should_close() && !submitted {
+                cancelled = true;
+            }
+            if submitted {
+                let target = dlg.target.clone();
+                let mode = dlg.mode;
+                self.do_merge(target, mode);
+            } else if !cancelled {
+                self.merge_dialog = Some(dlg);
             }
         }
 

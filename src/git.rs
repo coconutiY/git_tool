@@ -67,6 +67,13 @@ pub struct ConflictContent {
     pub theirs: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MergeMode {
+    Default,
+    FfOnly,
+    NoFf,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum ResolveChoice {
     Ours,
@@ -1049,9 +1056,17 @@ impl Git {
         self.cmd(&["branch", flag, name]).map(|_| ())
     }
 
-    #[allow(dead_code)]
-    pub fn merge(&self, branch: &str) -> Result<String, String> {
-        self.cmd(&["merge", "--no-edit", branch])
+    /// 合并方式：默认（允许快进）/ 仅快进 / 不使用快进（--no-ff）
+    pub fn merge_with(&self, target: &str, mode: MergeMode) -> Result<String, String> {
+        let mut args = vec!["merge", "--no-edit"];
+        match mode {
+            MergeMode::Default => {}
+            MergeMode::FfOnly => args.push("--ff-only"),
+            MergeMode::NoFf => args.push("--no-ff"),
+        }
+        args.push("--");
+        args.push(target);
+        self.cmd(&args)
     }
 
     /// 是否存在提交（unborn 分支没有 HEAD）
@@ -1059,6 +1074,12 @@ impl Git {
         self.cmd_raw(&["rev-parse", "--verify", "-q", "HEAD"])
             .map(|(ok, _, _)| ok)
             .unwrap_or(false)
+    }
+
+    /// 旧的默认合并（保留给测试/兼容）
+    #[cfg(test)]
+    pub fn merge(&self, branch: &str) -> Result<String, String> {
+        self.merge_with(branch, MergeMode::Default)
     }
 
     /// 冲突文件列表（界面刷新已改为从 `status` 结果推导，此处保留给测试使用）
@@ -2179,5 +2200,39 @@ mod tests {
         assert_eq!(authors, vec!["alice", "tester"], "{authors:?}");
         assert!(files.iter().any(|p| p == "feature.txt"), "{files:?}");
         assert!(!files.iter().any(|p| p == "main.txt"), "{files:?}");
+    }
+
+    #[test]
+    fn merge_modes_no_ff_and_ff_only() {
+        let dir = scratch_repo("merge_modes");
+        let git = Git::open(&dir).unwrap();
+        git.cmd_env(&["checkout", "-qb", "feature"], &[]).unwrap();
+        std::fs::write(dir.join("feature.txt"), "f\n").unwrap();
+        git.commit("feature work", &["feature.txt".into()]).unwrap();
+        git.checkout("master").unwrap();
+        std::fs::write(dir.join("main.txt"), "m\n").unwrap();
+        git.commit("main work", &["main.txt".into()]).unwrap();
+
+        // 分叉后 --ff-only 必须失败，且不留下进行中的操作
+        assert!(git.merge_with("feature", MergeMode::FfOnly).is_err());
+        assert!(git.op_in_progress().is_none());
+
+        // 默认合并成功并产生合并提交（分叉后无法快进）
+        git.merge_with("feature", MergeMode::Default).unwrap();
+        let parents = git
+            .cmd(&["rev-list", "--parents", "-n", "1", "HEAD"])
+            .unwrap();
+        assert_eq!(parents.split_whitespace().count(), 3, "{parents}");
+
+        // 再建一个可快进的分支，用 --no-ff 也生成合并提交
+        git.cmd_env(&["checkout", "-qb", "topic", "master~1"], &[]).unwrap();
+        std::fs::write(dir.join("topic.txt"), "t\n").unwrap();
+        git.commit("topic work", &["topic.txt".into()]).unwrap();
+        git.checkout("master").unwrap();
+        git.merge_with("topic", MergeMode::NoFf).unwrap();
+        let parents = git
+            .cmd(&["rev-list", "--parents", "-n", "1", "HEAD"])
+            .unwrap();
+        assert_eq!(parents.split_whitespace().count(), 3, "{parents}");
     }
 }

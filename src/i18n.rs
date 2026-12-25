@@ -451,6 +451,18 @@ catalog! {
     NewName => ("新名称", "New name"),
     BranchRenamed => ("已将 {} 重命名为 {}", "Renamed {} to {}"),
 
+    // ── P2：合并 / 变基 / 标签 / 暂存 ──
+    MenuMergeIntoCurrent => ("合并到当前分支", "Merge into current branch"),
+    MergeDialogTitle => ("合并到当前分支", "Merge into current branch"),
+    MergeTargetLabel => ("合并来源", "Merge from"),
+    MergeModeLabel => ("合并方式", "Merge mode"),
+    MergeModeDefault => ("默认（可快进）", "Default (allow fast-forward)"),
+    MergeModeFfOnly => ("仅快进", "Fast-forward only"),
+    MergeModeNoFf => ("始终创建合并提交", "Always create merge commit"),
+    MergeInto => ("将 {} 合并到 {}", "Merge {} into {}"),
+    MergeDone => ("已合并 {}", "Merged {}"),
+    MergeFailed => ("合并失败: {}", "Merge failed: {}"),
+
     // ── 详情 / 对比视图 ──
     BackToLog => ("返回日志", "Back to log"),
     ViewStaged => ("已暂存", "Staged"),
