@@ -1069,6 +1069,16 @@ impl Git {
         self.cmd(&args)
     }
 
+    /// 非交互式变基：把当前分支变基到 `upstream`（默认自动选后端，冲突时进入 rebase-merge/rebase-apply 状态）
+    pub fn rebase(&self, upstream: &str) -> Result<String, String> {
+        self.cmd(&["rebase", "--", upstream])
+    }
+
+    /// 变基时跳过当前冲突提交
+    pub fn rebase_skip(&self) -> Result<(), String> {
+        self.cmd(&["rebase", "--skip"]).map(|_| ())
+    }
+
     /// 是否存在提交（unborn 分支没有 HEAD）
     pub fn has_head(&self) -> bool {
         self.cmd_raw(&["rev-parse", "--verify", "-q", "HEAD"])
@@ -1099,13 +1109,16 @@ impl Git {
     ///
     /// 状态文件位于当前工作树对应的真实 gitdir 下：主仓库是 `.git/`，linked worktree 是
     /// `.git/worktrees/<name>/`，所以不能直接用 `root/.git` 拼路径。
+    /// 变基在交互/合并后端下是 `rebase-merge/` 目录，在 apply 后端下是 `rebase-apply/` 目录。
     pub fn op_in_progress(&self) -> Option<OpKind> {
         let dir = self.absolute_git_dir()?;
+        if dir.join("rebase-merge").exists() || dir.join("rebase-apply").exists() {
+            return Some(OpKind::Rebase);
+        }
         for (file, kind) in [
             ("MERGE_HEAD", OpKind::Merge),
             ("CHERRY_PICK_HEAD", OpKind::CherryPick),
             ("REVERT_HEAD", OpKind::Revert),
-            ("REBASE_HEAD", OpKind::Rebase),
         ] {
             if dir.join(file).exists() {
                 return Some(kind);
@@ -1166,7 +1179,7 @@ impl Git {
                 OpKind::Merge => self.cmd(&["merge", "--abort"]).map(|_| ()),
                 OpKind::CherryPick => self.cmd(&["cherry-pick", "--abort"]).map(|_| ()),
                 OpKind::Revert => self.cmd(&["revert", "--abort"]).map(|_| ()),
-                OpKind::Rebase => Err(crate::tr!(UnsupportedAbort, op.label())),
+                OpKind::Rebase => self.cmd(&["rebase", "--abort"]).map(|_| ()),
             }
         } else {
             Err(crate::t!(NoOpInProgress).into())
@@ -1180,7 +1193,7 @@ impl Git {
                 OpKind::Merge => self.cmd(&["commit", "--no-edit"]).map(|_| ()),
                 OpKind::CherryPick => self.cmd(&["cherry-pick", "--continue"]).map(|_| ()),
                 OpKind::Revert => self.cmd(&["revert", "--continue"]).map(|_| ()),
-                OpKind::Rebase => Err(crate::tr!(UnsupportedContinue, op.label())),
+                OpKind::Rebase => self.cmd(&["rebase", "--continue"]).map(|_| ()),
             }
         } else {
             Err(crate::t!(NoOpInProgress).into())
@@ -2234,5 +2247,59 @@ mod tests {
             .cmd(&["rev-list", "--parents", "-n", "1", "HEAD"])
             .unwrap();
         assert_eq!(parents.split_whitespace().count(), 3, "{parents}");
+    }
+
+    #[test]
+    fn rebase_conflict_continue_skip_and_abort() {
+        let dir = scratch_repo("rebase");
+        let git = Git::open(&dir).unwrap();
+        git.cmd_env(&["checkout", "-qb", "feature"], &[]).unwrap();
+        std::fs::write(dir.join("keep.txt"), "FEATURE\n").unwrap();
+        git.commit("feature edit", &["keep.txt".into()]).unwrap();
+        git.checkout("master").unwrap();
+        std::fs::write(dir.join("keep.txt"), "MASTER\n").unwrap();
+        git.commit("master edit", &["keep.txt".into()]).unwrap();
+
+        // 变基产生冲突：应识别为 Rebase 进行中
+        git.checkout("feature").unwrap();
+        assert!(git.rebase("master").is_err());
+        assert_eq!(git.op_in_progress(), Some(OpKind::Rebase));
+        assert_eq!(git.conflicts(), vec!["keep.txt".to_string()]);
+
+        // 中止变基：回到 feature 原状
+        git.abort_op().unwrap();
+        assert!(git.op_in_progress().is_none());
+        assert_eq!(std::fs::read_to_string(dir.join("keep.txt")).unwrap(), "FEATURE\n");
+
+        // 再次变基，用跳过当前提交完成
+        assert!(git.rebase("master").is_err());
+        git.rebase_skip().unwrap();
+        assert!(git.op_in_progress().is_none());
+        // 跳过冲突提交后，feature 与 master 历史相同（只剩 master 上的提交）
+        let head = git.cmd(&["rev-parse", "HEAD"]).unwrap();
+        let master = git.cmd(&["rev-parse", "master"]).unwrap();
+        assert_eq!(head.trim(), master.trim());
+        assert_eq!(git.branches().unwrap().1, "feature");
+    }
+
+    #[test]
+    fn rebase_conflict_resolve_and_continue() {
+        let dir = scratch_repo("rebase_continue");
+        let git = Git::open(&dir).unwrap();
+        git.cmd_env(&["checkout", "-qb", "feature"], &[]).unwrap();
+        std::fs::write(dir.join("keep.txt"), "FEATURE\n").unwrap();
+        git.commit("feature edit", &["keep.txt".into()]).unwrap();
+        git.checkout("master").unwrap();
+        std::fs::write(dir.join("keep.txt"), "MASTER\n").unwrap();
+        git.commit("master edit", &["keep.txt".into()]).unwrap();
+
+        git.checkout("feature").unwrap();
+        assert!(git.rebase("master").is_err());
+        assert_eq!(git.op_in_progress(), Some(OpKind::Rebase));
+        git.resolve_conflict("keep.txt", ResolveChoice::Theirs).unwrap();
+        git.continue_op().unwrap();
+        assert!(git.op_in_progress().is_none());
+        assert_eq!(std::fs::read_to_string(dir.join("keep.txt")).unwrap(), "FEATURE\n");
+        assert_eq!(git.branches().unwrap().1, "feature");
     }
 }

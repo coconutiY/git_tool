@@ -151,6 +151,11 @@ struct MergeDialog {
     mode: MergeMode,
 }
 
+/// 变基到目标分支对话框
+struct RebaseDialog {
+    target: String,
+}
+
 /// 需要凭证的远程操作
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RemoteOp {
@@ -432,6 +437,7 @@ pub struct App {
     /// `git_op` 之后需要在新状态到达时检查是否退出冲突视图
     exit_conflict_after_refresh: bool,
     merge_dialog: Option<MergeDialog>,
+    rebase_dialog: Option<RebaseDialog>,
 }
 
 /// 主密码输入场景
@@ -525,6 +531,7 @@ impl Default for App {
             refresh_pending: false,
             exit_conflict_after_refresh: false,
             merge_dialog: None,
+            rebase_dialog: None,
             filter_authors: Vec::new(),
             filter_files: Vec::new(),
         }
@@ -971,6 +978,7 @@ impl App {
                 self.confirm_reset = None;
                 self.confirm_discard_file = None;
                 self.merge_dialog = None;
+                self.rebase_dialog = None;
                 self.start_watcher();
                 self.refresh();
                 self.persist_settings();
@@ -1540,6 +1548,17 @@ impl App {
         });
     }
 
+    /// 打开「变基到目标分支」对话框
+    fn open_rebase_dialog(&mut self, target: &str) {
+        if self.current_branch.is_empty() {
+            self.log_error(t!(OperationFailed));
+            return;
+        }
+        self.rebase_dialog = Some(RebaseDialog {
+            target: target.to_string(),
+        });
+    }
+
     /// 执行合并（失败时保留冲突状态并刷新，让冲突解决界面出现）
     fn do_merge(&mut self, target: String, mode: MergeMode) {
         let Some(git) = &self.git else { return };
@@ -1549,6 +1568,18 @@ impl App {
             Err(e) => self.log_error(tr!(MergeFailed, e)),
         }
         let _ = current;
+        self.exit_conflict_after_refresh = true;
+        self.refresh();
+    }
+
+    /// 执行变基（冲突时进入 rebase 状态，由冲突解决界面继续/中止/跳过）
+    fn do_rebase(&mut self, target: String) {
+        let Some(git) = &self.git else { return };
+        let current = self.current_branch.clone();
+        match git.rebase(&target) {
+            Ok(_) => self.log_info(tr!(RebaseDone, current, target)),
+            Err(e) => self.log_error(tr!(RebaseFailed, e)),
+        }
         self.exit_conflict_after_refresh = true;
         self.refresh();
     }
@@ -2686,6 +2717,10 @@ fn branch_row(ui: &mut egui::Ui, display: &str, b: &str, is_cur: bool, pal: &Pal
             menu_action = Some(9);
             ui.close();
         }
+        if !is_cur && ui.button(t!(MenuRebaseOnto)).clicked() {
+            menu_action = Some(10);
+            ui.close();
+        }
         ui.separator();
         if ui.button(t!(ShowDiffWithWorktree)).clicked() {
             menu_action = Some(2);
@@ -2756,6 +2791,7 @@ fn branch_row(ui: &mut egui::Ui, display: &str, b: &str, is_cur: bool, pal: &Pal
                 app.git_op(&tr!(SwitchedTo, b), |g| g.checkout(b));
             }
             Some(9) => app.open_merge_dialog(b, None),
+            Some(10) => app.open_rebase_dialog(b),
             _ => {}
         }
     });
@@ -2808,6 +2844,10 @@ fn draw_branch_tree(
                         }
                         if ui.button(t!(MenuMergeIntoCurrent)).clicked() {
                             app.open_merge_dialog(b, None);
+                            ui.close();
+                        }
+                        if ui.button(t!(MenuRebaseOnto)).clicked() {
+                            app.open_rebase_dialog(b);
                             ui.close();
                         }
                     });
@@ -4893,6 +4933,44 @@ impl eframe::App for App {
             }
         }
 
+        // 变基对话框
+        if let Some(dlg) = self.rebase_dialog.take() {
+            let mut cancelled = false;
+            let mut submitted = false;
+            let modal = ui::dialog_modal(egui::Id::new("dlg_rebase"), &pal).show(ui.ctx(), |ui| {
+                ui.set_min_width(420.0);
+                ui::dialog_header(ui, icon::GIT_COMMIT, pal.accent_blue, t!(RebaseDialogTitle), &pal);
+                ui::form_row(ui, t!(RebaseOntoLabel), &pal, |ui| {
+                    ui.label(egui::RichText::new(&dlg.target).monospace().color(pal.text));
+                });
+                ui.add_space(8.0);
+                ui::danger_banner(
+                    ui,
+                    tr!(RebaseConfirmBody, self.current_branch, dlg.target),
+                    &pal,
+                );
+                ui::dialog_footer(ui, |ui| {
+                    if ui.add(ui::secondary_button(t!(Cancel), &pal)).clicked() {
+                        cancelled = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(ui::primary_button(t!(Confirm), &pal)).clicked() {
+                            submitted = true;
+                        }
+                    });
+                });
+            });
+            if modal.should_close() && !submitted {
+                cancelled = true;
+            }
+            if submitted {
+                let target = dlg.target.clone();
+                self.do_rebase(target);
+            } else if !cancelled {
+                self.rebase_dialog = Some(dlg);
+            }
+        }
+
         // 凭证管理窗口
         show_cred_manager(ui.ctx(), self, &pal);
 
@@ -5096,6 +5174,7 @@ impl eframe::App for App {
             let mut resolve_file: Option<String> = None;
             let mut rollback = false;
             let mut continue_op = false;
+            let mut skip_rebase = false;
             ui::dialog_modal(egui::Id::new("conflict_dialog"), &pal).show(ui.ctx(), |ui| {
                 ui.set_min_width(460.0);
                 ui::dialog_header(ui, icon::GIT_MERGE, pal.diff_del, title, &pal);
@@ -5153,6 +5232,11 @@ impl eframe::App for App {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if self.conflicts.is_empty() {
+                            if self.op_in_progress == Some(OpKind::Rebase) {
+                                if ui.add(ui::secondary_button(t!(RebaseSkip), &pal)).clicked() {
+                                    skip_rebase = true;
+                                }
+                            }
                             if ui.add(ui::primary_button(t!(ContinueOp), &pal)).clicked() {
                                 continue_op = true;
                             }
@@ -5173,6 +5257,9 @@ impl eframe::App for App {
                 self.conflict_dialog = false;
                 self.dialog_selected = None;
                 self.git_op(t!(AbortDone), |g| g.abort_op());
+                self.view = View::Log;
+            } else if skip_rebase {
+                self.git_op(t!(ContinueDone), |g| g.rebase_skip());
                 self.view = View::Log;
             } else if continue_op {
                 self.git_op(t!(ContinueDone), |g| g.continue_op());

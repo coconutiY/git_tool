@@ -380,8 +380,7 @@ catalog! {
     AbortDone => ("已回滚本次操作", "Operation aborted"),
     ContinueDone => ("已继续完成操作", "Operation continued"),
     NoOpInProgress => ("当前没有进行中的操作", "No operation is in progress"),
-    UnsupportedAbort => ("暂不支持中止 {}", "Aborting {} is not supported"),
-    UnsupportedContinue => ("暂不支持继续 {}", "Continuing {} is not supported"),
+    RebaseSkip => ("跳过当前提交", "Skip commit"),
     ConflictResolved => ("已解决: {}", "Resolved: {}"),
     ResolveConflictFailed => ("解决冲突失败: {}", "Failed to resolve conflict: {}"),
     BackToConflictList => ("返回冲突列表", "Back to conflict list"),
@@ -453,6 +452,7 @@ catalog! {
 
     // ── P2：合并 / 变基 / 标签 / 暂存 ──
     MenuMergeIntoCurrent => ("合并到当前分支", "Merge into current branch"),
+    MenuRebaseOnto => ("将当前分支变基到…", "Rebase current branch onto…"),
     MergeDialogTitle => ("合并到当前分支", "Merge into current branch"),
     MergeTargetLabel => ("合并来源", "Merge from"),
     MergeModeLabel => ("合并方式", "Merge mode"),
@@ -460,6 +460,14 @@ catalog! {
     MergeModeFfOnly => ("仅快进", "Fast-forward only"),
     MergeModeNoFf => ("始终创建合并提交", "Always create merge commit"),
     MergeInto => ("将 {} 合并到 {}", "Merge {} into {}"),
+    RebaseDialogTitle => ("变基到目标分支", "Rebase onto"),
+    RebaseOntoLabel => ("目标（upstream）", "Upstream"),
+    RebaseConfirmBody => (
+        "将把当前分支 {} 上的提交重放到 {} 之上，提交历史会被改写。",
+        "Commits on {} will be replayed onto {}. History will be rewritten.",
+    ),
+    RebaseDone => ("已将 {} 变基到 {}", "Rebased {} onto {}"),
+    RebaseFailed => ("变基失败: {}", "Rebase failed: {}"),
     MergeDone => ("已合并 {}", "Merged {}"),
     MergeFailed => ("合并失败: {}", "Merge failed: {}"),
 
