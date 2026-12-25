@@ -1912,13 +1912,34 @@ fn branch_filter_tree(
     changed: &mut bool,
 ) {
     for node in nodes {
+        let has_children = !node.children.is_empty();
+        let key = format!("{key_prefix}:{}", node.path);
+        let auto_open = !q.is_empty();
+        let mut toggled = false;
         if let Some(b) = &node.branch {
-            // 叶子：带搜索过滤
-            if !q.is_empty() && !b.to_lowercase().contains(q) {
+            // 分支节点：叶子直接显示；同时有子节点的（feat/dev 与 feat/dev/v1 共存）还要在左侧提供折叠箭头。
+            // 搜索时自身或任一后代匹配就显示，子节点由递归按同一搜索词过滤。
+            let self_matches = q.is_empty() || b.to_lowercase().contains(q);
+            let descendant_matches = !q.is_empty() && has_children && branch_tree_matches(node, q);
+            if !self_matches && !descendant_matches {
                 continue;
             }
             ui.horizontal(|ui| {
                 ui.add_space(depth as f32 * 12.0);
+                if has_children {
+                    let is_collapsed = collapsed.contains(&key);
+                    let arrow = if is_collapsed && !auto_open {
+                        icon::CARET_RIGHT
+                    } else {
+                        icon::CARET_DOWN
+                    };
+                    if ui
+                        .add(egui::Label::new(icon_text(arrow, pal.muted)).sense(egui::Sense::click()))
+                        .clicked()
+                    {
+                        toggled = true;
+                    }
+                }
                 ui.label(icon_text(icon::GIT_BRANCH, pal.muted));
                 let mut on = selected.contains(b);
                 let cb = ui.add(egui::Checkbox::new(
@@ -1939,10 +1960,7 @@ fn branch_filter_tree(
             if !q.is_empty() && !branch_tree_matches(node, q) {
                 continue;
             }
-            let key = format!("{key_prefix}:{}", node.path);
             let is_collapsed = collapsed.contains(&key);
-            let auto_open = !q.is_empty();
-            let mut toggled = false;
             ui.horizontal(|ui| {
                 ui.add_space(depth as f32 * 12.0);
                 let arrow = if is_collapsed && !auto_open {
@@ -1981,24 +1999,23 @@ fn branch_filter_tree(
                     toggled = true;
                 }
             });
-            if toggled {
-                if !collapsed.remove(&key) {
-                    collapsed.insert(key.clone());
-                }
-            }
-            if auto_open || !collapsed.contains(&key) {
-                branch_filter_tree(
-                    ui,
-                    depth + 1,
-                    key_prefix,
-                    &node.children,
-                    q,
-                    pal,
-                    collapsed,
-                    selected,
-                    changed,
-                );
-            }
+        }
+        if toggled && !collapsed.remove(&key) {
+            collapsed.insert(key.clone());
+        }
+        // 子节点：目录折叠时隐藏；分支兼目录节点与纯目录节点共用同一个 key
+        if has_children && (auto_open || !collapsed.contains(&key)) {
+            branch_filter_tree(
+                ui,
+                depth + 1,
+                key_prefix,
+                &node.children,
+                q,
+                pal,
+                collapsed,
+                selected,
+                changed,
+            );
         }
     }
 }
@@ -2006,11 +2023,11 @@ fn branch_filter_tree(
 /// 目录下是否有任意分支名包含搜索词
 fn branch_tree_matches(node: &BranchTree, q: &str) -> bool {
     for c in &node.children {
-        if let Some(b) = &c.branch {
-            if b.to_lowercase().contains(q) {
-                return true;
-            }
-        } else if branch_tree_matches(c, q) {
+        if c.branch.as_deref().is_some_and(|b| b.to_lowercase().contains(q)) {
+            return true;
+        }
+        // 分支兼目录节点（feat/dev 与 feat/dev/v1 共存）自身不匹配时也要继续看它的子节点
+        if branch_tree_matches(c, q) {
             return true;
         }
     }
@@ -2370,10 +2387,11 @@ fn year_month_label(year: i32, month: u32) -> String {
         12 => t!(MonthDec),
         _ => "",
     };
+    // 标题模板随语言走 i18n，顺序差异（年在前 / 月在前）由模板决定
     if crate::i18n::lang() == crate::i18n::Lang::ZhCn {
-        format!("{year} 年 {name}")
+        tr!(CalendarTitle, year, name)
     } else {
-        format!("{name} {year}")
+        tr!(CalendarTitle, name, year)
     }
 }
 
@@ -2423,24 +2441,26 @@ fn status_color(pal: &Palette, c: char) -> egui::Color32 {
 struct BranchTree {
     name: String,
     path: String,
-    /// 叶子节点时为本分支全名
+    /// 节点本身就是一个分支时为本分支全名；同时有子节点时目录行下仍可操作该分支
     branch: Option<String>,
     children: Vec<BranchTree>,
 }
 
 impl BranchTree {
     fn is_dir(&self) -> bool {
-        self.branch.is_none()
+        !self.children.is_empty()
     }
 }
 
 /// 把分支名列表按 '/' 转成树，例如 ["feat/dev/v1","fix/x"] →
-/// feat → dev → v1；fix → x
+/// feat → dev → v1；fix → x。`feat/dev` 与 `feat/dev/v1` 共存时，
+/// `feat/dev` 节点既是目录又保留分支名（`branch` 为 Some）。
 fn build_branch_tree(names: &[String]) -> Vec<BranchTree> {
     #[derive(Default)]
     struct Tmp {
         children: std::collections::BTreeMap<String, Tmp>,
     }
+    let branches: HashSet<&str> = names.iter().map(String::as_str).collect();
     let mut root = Tmp::default();
     for n in names {
         let mut cur = &mut root;
@@ -2448,7 +2468,7 @@ fn build_branch_tree(names: &[String]) -> Vec<BranchTree> {
             cur = cur.children.entry(part.to_string()).or_default();
         }
     }
-    fn conv(name: &str, path: &str, t: &Tmp) -> BranchTree {
+    fn conv(name: &str, path: &str, t: &Tmp, branches: &HashSet<&str>) -> BranchTree {
         let mut children: Vec<BranchTree> = t
             .children
             .iter()
@@ -2458,7 +2478,7 @@ fn build_branch_tree(names: &[String]) -> Vec<BranchTree> {
                 } else {
                     format!("{path}/{n}")
                 };
-                conv(n, &p, c)
+                conv(n, &p, c, branches)
             })
             .collect();
         children.sort_by(|a, b| {
@@ -2466,18 +2486,17 @@ fn build_branch_tree(names: &[String]) -> Vec<BranchTree> {
                 .cmp(&a.is_dir())
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
-        let is_leaf = children.is_empty();
         BranchTree {
             name: name.to_string(),
             path: path.to_string(),
-            branch: if is_leaf { Some(path.to_string()) } else { None },
+            branch: branches.contains(path).then(|| path.to_string()),
             children,
         }
     }
     let mut out: Vec<BranchTree> = root
         .children
         .iter()
-        .map(|(n, c)| conv(n, n, c))
+        .map(|(n, c)| conv(n, n, c, &branches))
         .collect();
     out.sort_by(|a, b| {
         b.is_dir()
@@ -2688,9 +2707,25 @@ fn draw_branch_tree(
     app: &mut App,
 ) {
     for node in nodes {
+        let has_children = !node.children.is_empty();
+        // 分支行：叶子节点是分支；同时有子节点的目录节点（feat/dev 与 feat/dev/v1 共存）也算一个可操作的分支。
         if let Some(b) = &node.branch {
             ui.horizontal(|ui| {
                 ui.add_space(depth as f32 * 12.0);
+                if has_children {
+                    // 目录节点同时是分支：左侧保留折叠箭头，点击箭头展开/收起，点击分支名做分支操作
+                    let key = format!("{key_prefix}:{}", node.path);
+                    let is_collapsed = collapsed.contains(&key);
+                    let arrow = if is_collapsed { icon::CARET_RIGHT } else { icon::CARET_DOWN };
+                    if ui
+                        .add(egui::Label::new(icon_text(arrow, pal.muted)).sense(egui::Sense::click()))
+                        .clicked()
+                    {
+                        if !collapsed.remove(&key) {
+                            collapsed.insert(key.clone());
+                        }
+                    }
+                }
                 if is_remote {
                     ui.label(icon_text(icon::GIT_BRANCH, pal.accent_blue));
                     let resp = ui.selectable_label(false, node.name.as_str());
@@ -2715,7 +2750,7 @@ fn draw_branch_tree(
                     branch_row(ui, &node.name, b, is_cur, pal, app);
                 }
             });
-        } else {
+        } else if has_children {
             let key = format!("{key_prefix}:{}", node.path);
             let is_collapsed = collapsed.contains(&key);
             let mut toggled = false;
@@ -2754,18 +2789,22 @@ fn draw_branch_tree(
                     collapsed.insert(key.clone());
                 }
             }
-            if !collapsed.contains(&key) {
-                draw_branch_tree(
-                    ui,
-                    &node.children,
-                    depth + 1,
-                    key_prefix,
-                    is_remote,
-                    pal,
-                    collapsed,
-                    app,
-                );
-            }
+        }
+        // 子节点：目录折叠时隐藏；纯目录节点按 collapsed 判断，分支兼目录节点则使用各自的 key
+        let key = format!("{key_prefix}:{}", node.path);
+        let show_children = has_children
+            && !collapsed.contains(&key);
+        if show_children {
+            draw_branch_tree(
+                ui,
+                &node.children,
+                depth + 1,
+                key_prefix,
+                is_remote,
+                pal,
+                collapsed,
+                app,
+            );
         }
     }
 }
@@ -4474,8 +4513,19 @@ impl eframe::App for App {
                         });
                     });
                     if let Some(Ok(new_name)) = done.clone() {
-                        let msg = tr!(BranchCreated, new_name);
-                        self.git_op(&msg, |g| g.create_branch_at(&new_name, &base));
+                        // 先用 git check-ref-format 校验名称，避免把非法名 / 选项参数传给 git branch
+                        let valid = self
+                            .git
+                            .as_ref()
+                            .map(|g| g.validate_branch_name(&new_name));
+                        match valid {
+                            Some(Ok(())) => {
+                                let msg = tr!(BranchCreated, new_name);
+                                self.git_op(&msg, |g| g.create_branch_at(&new_name, &base));
+                            }
+                            Some(Err(e)) => self.log_error(tr!(CreateBranchFailed, e)),
+                            None => {}
+                        }
                     } else if !cancelled {
                         self.branch_dialog = Some(BranchDialog::NewBranch { base, name });
                     }
@@ -4516,8 +4566,18 @@ impl eframe::App for App {
                         });
                     });
                     if let Some(Ok(new_name)) = done {
-                        let msg = tr!(BranchRenamed, old, new_name);
-                        self.git_op(&msg, |g| g.rename_branch(&old, &new_name));
+                        let valid = self
+                            .git
+                            .as_ref()
+                            .map(|g| g.validate_branch_name(&new_name));
+                        match valid {
+                            Some(Ok(())) => {
+                                let msg = tr!(BranchRenamed, old, new_name);
+                                self.git_op(&msg, |g| g.rename_branch(&old, &new_name));
+                            }
+                            Some(Err(e)) => self.log_error(tr!(RenameBranchFailed, e)),
+                            None => {}
+                        }
                     } else if !cancelled {
                         self.branch_dialog = Some(BranchDialog::Rename { old, name });
                     }
@@ -5041,13 +5101,12 @@ mod tests {
     fn names(t: &[BranchTree]) -> Vec<String> {
         let mut out = Vec::new();
         for n in t {
+            let dir = if n.children.is_empty() { "" } else { " (dir)" };
             match &n.branch {
-                Some(b) => out.push(format!("B:{b}")),
-                None => {
-                    out.push(format!("D:{}", n.path));
-                    out.extend(names(&n.children));
-                }
+                Some(b) => out.push(format!("B:{b}{dir}")),
+                None => out.push(format!("D:{}", n.path)),
             }
+            out.extend(names(&n.children));
         }
         out
     }
@@ -5060,9 +5119,9 @@ mod tests {
             .collect();
         let tree = build_branch_tree(&files);
         let got = names(&tree);
-        // 目录优先（feat, fix），feat/dev 既是分支又是目录：dev 下有 v1 时 dev 变成目录，feat/dev 本身不再单独成叶
+        // feat/dev 既是分支又是目录：既要能操作 feat/dev 分支，也要保留子节点 feat/dev/v1
         assert!(got.contains(&"D:feat".to_string()), "{got:?}");
-        assert!(got.contains(&"D:feat/dev".to_string()), "{got:?}");
+        assert!(got.contains(&"B:feat/dev (dir)".to_string()), "{got:?}");
         assert!(got.contains(&"B:feat/dev/v1".to_string()), "{got:?}");
         assert!(got.contains(&"D:fix".to_string()), "{got:?}");
         assert!(got.contains(&"B:fix/x".to_string()), "{got:?}");
@@ -5077,6 +5136,36 @@ mod tests {
         assert!(got.contains(&"D:feat".to_string()), "{got:?}");
         assert!(got.contains(&"B:feat/dev".to_string()), "{got:?}");
         assert!(got.contains(&"B:feat/other".to_string()), "{got:?}");
+    }
+
+    #[test]
+    fn branch_tree_search_matches_branch_and_descendants() {
+        let files: Vec<String> = ["feat/dev", "feat/dev/v1", "fix/x"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let tree = build_branch_tree(&files);
+        // 分支兼目录节点自身匹配 + 其子节点也匹配
+        let feat = &tree[0];
+        assert_eq!(feat.path, "feat");
+        assert!(branch_tree_matches(feat, "dev"));
+        assert!(branch_tree_matches(feat, "v1"));
+        // 分支兼目录节点自身不匹配时，仍能通过子节点继续向下匹配
+        let dev = &feat.children[0];
+        assert_eq!(dev.branch.as_deref(), Some("feat/dev"));
+        assert!(!dev.branch.as_deref().unwrap().contains("v1"));
+        assert!(branch_tree_matches(dev, "v1"));
+        assert!(!branch_tree_matches(dev, "nope"));
+    }
+
+    #[test]
+    fn calendar_title_follows_language() {
+        let before = crate::i18n::lang();
+        crate::i18n::set_lang(crate::i18n::Lang::ZhCn);
+        assert_eq!(year_month_label(2026, 12), "2026 年 12 月");
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+        assert_eq!(year_month_label(2026, 12), "December 2026");
+        crate::i18n::set_lang(before);
     }
 
     #[test]

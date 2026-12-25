@@ -979,7 +979,24 @@ impl Git {
         self.update_branch_env(branch, is_current, &[])
     }
 
-    #[allow(dead_code)]
+    /// 校验分支名：拒绝空名、以 `-` 开头（会被 git 当成选项）以及不合法的 ref 名。
+    pub fn validate_branch_name(&self, name: &str) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(crate::t!(BranchNameEmpty).to_string());
+        }
+        if name.starts_with('-') {
+            return Err(crate::t!(BranchNameDash).to_string());
+        }
+        let (ok, _, _) = self.cmd_raw(&["check-ref-format", "--branch", name])?;
+        if !ok {
+            return Err(crate::tr!(BranchNameInvalid, name).to_string());
+        }
+        Ok(())
+    }
+
+    /// 创建分支（界面统一走 `create_branch_at`，这里保留给测试使用）
+    #[cfg(test)]
     pub fn create_branch(&self, name: &str, checkout: bool) -> Result<(), String> {
         if checkout {
             self.cmd(&["checkout", "-b", name]).map(|_| ())
@@ -2077,5 +2094,17 @@ mod tests {
         let e = st.iter().find(|e| e.path == "first.txt").unwrap();
         assert_eq!((e.index, e.worktree), ('?', '?'), "{st:?}");
         let _ = std::fs::remove_dir_all(&fresh);
+    }
+
+    #[test]
+    fn validate_branch_name_rejects_bad_names() {
+        let dir = scratch_repo("branch_name");
+        let git = Git::open(&dir).unwrap();
+        for ok in ["feature", "feat/dev/v1", "release-1.0"] {
+            assert!(git.validate_branch_name(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "   ", "-option", "--help", "has space", "a..b", "x.lock", "bad~1", "bad:name", "bad?name", "HEAD"] {
+            assert!(git.validate_branch_name(bad).is_err(), "{bad:?} should be rejected");
+        }
     }
 }
