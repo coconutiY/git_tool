@@ -589,13 +589,46 @@ impl Git {
         Ok(out)
     }
 
-    #[cfg(test)]
+    /// 暂存指定路径（`add -A`）。整文件暂存 / 取消暂存 / 丢弃等单文件操作都走这里。
     pub fn stage(&self, paths: &[String]) -> Result<(), String> {
         let mut args = vec!["add", "-A", "--"];
         for p in paths {
             args.push(p);
         }
         self.cmd(&args).map(|_| ())
+    }
+
+    /// 取消暂存指定路径：把暂存区恢复为 HEAD，工作区文件保持不动。
+    /// 重命名需要同时还原旧路径；unborn 分支（无 HEAD）时 `reset -- <path>` 会移除暂存条目。
+    pub fn unstage(&self, path: &str, old_path: Option<&str>) -> Result<(), String> {
+        let has_head = self.cmd_raw(&["rev-parse", "--verify", "-q", "HEAD"])?.0;
+        let mut args: Vec<&str> = vec!["reset", "-q"];
+        if has_head {
+            args.push("HEAD");
+        }
+        args.push("--");
+        args.push(path);
+        if let Some(old) = old_path
+            && old != path
+        {
+            args.push(old);
+        }
+        self.cmd(&args).map(|_| ())
+    }
+
+    /// 丢弃工作区修改：已跟踪文件从暂存区检出（保留 filters 与可执行位），
+    /// 未跟踪文件直接删除。暂存区内容本身不变。
+    pub fn discard_worktree(&self, path: &str, untracked: bool) -> Result<(), String> {
+        if untracked {
+            self.remove_worktree(path)
+        } else {
+            self.cmd(&["checkout-index", "-f", "--", path]).map(|_| ())
+        }
+    }
+
+    /// 删除未跟踪的工作区文件（只用于丢弃未跟踪文件的全部内容）。
+    pub fn remove_untracked(&self, path: &str) -> Result<(), String> {
+        self.remove_worktree(path)
     }
 
     /// 提交所选路径。
@@ -1967,5 +2000,62 @@ mod tests {
         let parents = wt_git.cmd(&["rev-list", "--parents", "-n", "1", "HEAD"]).unwrap();
         assert_eq!(parents.split_whitespace().count(), 3, "expected merge commit: {parents}");
         let _ = std::fs::remove_dir_all(&wt);
+    }
+
+    #[test]
+    fn per_file_unstage_discard_and_untracked() {
+        let dir = scratch_repo("per_file_ops");
+        let git = Git::open(&dir).unwrap();
+
+        // 修改已暂存文件：取消暂存后工作区内容保留、暂存区回到 HEAD。
+        std::fs::write(dir.join("keep.txt"), "changed\n").unwrap();
+        git.stage(&["keep.txt".into()]).unwrap();
+        git.unstage("keep.txt", None).unwrap();
+        let st = git.status().unwrap();
+        let e = st.iter().find(|e| e.path == "keep.txt").unwrap();
+        assert_eq!((e.index, e.worktree), ('.', 'M'), "{st:?}");
+        assert_eq!(std::fs::read_to_string(dir.join("keep.txt")).unwrap(), "changed\n");
+
+        // 丢弃工作区修改：恢复为暂存区（HEAD）内容。
+        git.discard_worktree("keep.txt", false).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("keep.txt")).unwrap(), "hello\n");
+        assert!(git.status().unwrap().is_empty());
+
+        // 重命名后取消暂存：旧路径还要恢复，新路径变成未跟踪。
+        std::fs::rename(dir.join("keep.txt"), dir.join("moved.txt")).unwrap();
+        git.stage(&["keep.txt".into(), "moved.txt".into()]).unwrap();
+        git.unstage("moved.txt", Some("keep.txt")).unwrap();
+        let st = git.status().unwrap();
+        assert!(st.iter().any(|e| e.path == "keep.txt" && e.worktree == 'D'), "{st:?}");
+        assert!(st.iter().any(|e| e.path == "moved.txt" && e.index == '?'), "{st:?}");
+
+        // 未跟踪文件：丢弃 / 删除都会移除文件。
+        std::fs::write(dir.join("untracked.txt"), "u\n").unwrap();
+        git.discard_worktree("untracked.txt", true).unwrap();
+        assert!(!dir.join("untracked.txt").exists());
+        std::fs::write(dir.join("untracked2.txt"), "u2\n").unwrap();
+        git.remove_untracked("untracked2.txt").unwrap();
+        assert!(!dir.join("untracked2.txt").exists());
+
+        // unborn 分支上取消暂存：新文件回到未跟踪。
+        let fresh = std::env::temp_dir().join(format!("git_tool_test_unborn_ops_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&fresh);
+        std::fs::create_dir_all(&fresh).unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@t.com"],
+            vec!["config", "user.name", "tester"],
+        ] {
+            let ok = Command::new("git").arg("-C").arg(&fresh).args(&args).status().unwrap().success();
+            assert!(ok, "git {args:?}");
+        }
+        std::fs::write(fresh.join("first.txt"), "1\n").unwrap();
+        let g2 = Git::open(&fresh).unwrap();
+        g2.stage(&["first.txt".into()]).unwrap();
+        g2.unstage("first.txt", None).unwrap();
+        let st = g2.status().unwrap();
+        let e = st.iter().find(|e| e.path == "first.txt").unwrap();
+        assert_eq!((e.index, e.worktree), ('?', '?'), "{st:?}");
+        let _ = std::fs::remove_dir_all(&fresh);
     }
 }

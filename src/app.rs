@@ -35,6 +35,16 @@ enum View {
     },
 }
 
+/// 更改列表行的逐文件操作
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChangeAction {
+    Stage,
+    Unstage,
+    Discard,
+    DeleteUntracked,
+}
+
+
 /// 文件树节点
 #[derive(Clone, Debug)]
 struct TreeNode {
@@ -373,6 +383,8 @@ pub struct App {
     ide_custom: Option<String>,
     /// 等待确认的差异块还原：(差异块数量, 请求)
     confirm_discard: Option<(usize, HunkRequest)>,
+    /// 等待确认的逐文件丢弃 / 删除：(是否删除未跟踪文件, 路径)
+    confirm_discard_file: Option<(bool, String)>,
 }
 
 /// 主密码输入场景
@@ -460,6 +472,7 @@ impl Default for App {
             ide_path: ide::default_settings_path(),
             ide_custom: None,
             confirm_discard: None,
+            confirm_discard_file: None,
         }
     }
 }
@@ -1231,6 +1244,66 @@ impl App {
             }
         }
         // 无论成功还是版本已过期，都重新读取状态与当前差异视图。
+        self.refresh();
+    }
+
+    /// 更改列表的逐文件操作：暂存、取消暂存、丢弃修改、删除未跟踪文件。
+    fn change_list_action(&mut self, action: ChangeAction, path: &str) {
+        let Some(git) = &self.git else { return };
+        let entry = self.status.iter().find(|e| e.path == path).cloned();
+        match action {
+            ChangeAction::Stage => {
+                match git.stage(&[path.to_string()]) {
+                    Ok(()) => {
+                        self.log_info(tr!(ChangeStaged, path));
+                        self.refresh();
+                    }
+                    Err(e) => self.log_error(tr!(OperationFailed, e)),
+                }
+            }
+            ChangeAction::Unstage => {
+                let old = entry.as_ref().and_then(|e| e.old_path.as_deref());
+                match git.unstage(path, old) {
+                    Ok(()) => {
+                        self.log_info(tr!(ChangeUnstaged, path));
+                        self.refresh();
+                    }
+                    Err(e) => self.log_error(tr!(OperationFailed, e)),
+                }
+            }
+            ChangeAction::Discard => {
+                // 丢弃 / 删除不可撤销：先弹出确认框，由确认框回调 commit_change_list_action。
+                self.confirm_discard_file = Some((false, path.to_string()));
+            }
+            ChangeAction::DeleteUntracked => {
+                self.confirm_discard_file = Some((true, path.to_string()));
+            }
+        }
+    }
+
+    /// 确认后执行丢弃修改 / 删除未跟踪文件。
+    fn commit_change_list_action(&mut self, delete_untracked: bool, path: &str) {
+        let Some(git) = &self.git else { return };
+        let untracked = self
+            .status
+            .iter()
+            .find(|e| e.path == path)
+            .is_some_and(|e| e.index == '?' && e.worktree == '?');
+        let result = if delete_untracked || untracked {
+            git.remove_untracked(path)
+        } else {
+            git.discard_worktree(path, false)
+        };
+        match result {
+            Ok(()) => {
+                if delete_untracked {
+                    self.log_info(tr!(ChangeDeleted, path));
+                } else {
+                    self.log_info(tr!(ChangeDiscarded, path));
+                }
+            }
+            Err(e) => self.log_error(tr!(OperationFailed, e)),
+        }
         self.refresh();
     }
 
@@ -2178,6 +2251,14 @@ fn year_month_label(year: i32, month: u32) -> String {
     }
 }
 
+/// 状态列的显示文本：未跟踪显示 `N`（`??` 看起来像乱码），`.` 用空格占位。
+fn status_label(index: char, worktree: char) -> String {
+    if index == '?' && worktree == '?' {
+        return "N".to_string();
+    }
+    let show = |c: char| if c == '.' { ' ' } else { c };
+    format!("{}{}", show(index), show(worktree))
+}
 /// 文件状态字母对应的颜色（跟随主题）
 fn status_color(pal: &Palette, c: char) -> egui::Color32 {
     match c {
@@ -3400,6 +3481,7 @@ impl eframe::App for App {
                         scroll.show(ui, |ui| {
                             let mut toggle: Option<(String, bool)> = None;
                             let mut select_diff: Option<String> = None;
+                            let mut file_action: Option<(ChangeAction, String)> = None;
                             for e in &self.status {
                                 ui.horizontal(|ui| {
                                     let mut on = self.checked.contains(&e.path);
@@ -3409,13 +3491,14 @@ impl eframe::App for App {
                                     let fname = e.path.rsplit('/').next().unwrap_or(&e.path);
                                     let fi = theme::file_icon(fname);
                                     ui.label(icon_text(fi, pal.icon_file));
-                                    let label = format!("{}{}", e.index, e.worktree);
+                                    let label = status_label(e.index, e.worktree);
+                                    let color_key = if e.worktree == '.' { e.index } else { e.worktree };
                                     if ui
                                         .add(
                                             egui::Label::new(
                                                 egui::RichText::new(label)
                                                     .monospace()
-                                                    .color(status_color(&pal, e.worktree)),
+                                                    .color(status_color(&pal, color_key)),
                                             )
                                             .sense(egui::Sense::click()),
                                         )
@@ -3423,18 +3506,156 @@ impl eframe::App for App {
                                     {
                                         select_diff = Some(e.path.clone());
                                     }
-                                    if ui
+                                    let path_resp = ui
                                         .add(
                                             egui::Label::new(
                                                 egui::RichText::new(&e.path).color(pal.text),
                                             )
                                             .sense(egui::Sense::click())
                                             .truncate(),
-                                        )
-                                        .clicked()
-                                    {
+                                        );
+                                    if path_resp.clicked() {
                                         select_diff = Some(e.path.clone());
                                     }
+                                    // 悬停行时在行尾显示快捷操作：暂存 / 取消暂存 / 丢弃 / 删除
+                                    let has_staged = e.has_staged();
+                                    let has_unstaged = e.has_unstaged();
+                                    let untracked = e.index == '?' && e.worktree == '?';
+                                    let row_hovered = ui.rect_contains_pointer(path_resp.rect);
+                                    if path_resp.hovered() || row_hovered {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if untracked {
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(icon_text(
+                                                                icon::TRASH,
+                                                                pal.diff_del,
+                                                            ))
+                                                            .frame(false),
+                                                        )
+                                                        .on_hover_text(t!(ChangeDeleteUntracked))
+                                                        .clicked()
+                                                    {
+                                                        file_action = Some((
+                                                            ChangeAction::DeleteUntracked,
+                                                            e.path.clone(),
+                                                        ));
+                                                    }
+                                                } else {
+                                                    if has_unstaged
+                                                        && ui
+                                                            .add(
+                                                                egui::Button::new(icon_text(
+                                                                    icon::X,
+                                                                    pal.diff_del,
+                                                                ))
+                                                                .frame(false),
+                                                            )
+                                                            .on_hover_text(t!(ChangeDiscard))
+                                                            .clicked()
+                                                    {
+                                                        file_action = Some((
+                                                            ChangeAction::Discard,
+                                                            e.path.clone(),
+                                                        ));
+                                                    }
+                                                    if has_staged
+                                                        && ui
+                                                            .add(
+                                                                egui::Button::new(icon_text(
+                                                                    icon::MINUS,
+                                                                    pal.accent_blue,
+                                                                ))
+                                                                .frame(false),
+                                                            )
+                                                            .on_hover_text(t!(ChangeUnstage))
+                                                            .clicked()
+                                                    {
+                                                        file_action = Some((
+                                                            ChangeAction::Unstage,
+                                                            e.path.clone(),
+                                                        ));
+                                                    }
+                                                    if has_unstaged
+                                                        && ui
+                                                            .add(
+                                                                egui::Button::new(icon_text(
+                                                                    icon::PLUS,
+                                                                    pal.accent_green,
+                                                                ))
+                                                                .frame(false),
+                                                            )
+                                                            .on_hover_text(t!(ChangeStage))
+                                                            .clicked()
+                                                    {
+                                                        file_action = Some((
+                                                            ChangeAction::Stage,
+                                                            e.path.clone(),
+                                                        ));
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    }
+                                    // 右键菜单提供同样的操作（不在悬停时也能触达）
+                                    path_resp.context_menu(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(&e.path).monospace().small(),
+                                        );
+                                        ui.separator();
+                                        if untracked {
+                                            if ui
+                                                .button(ui::danger_text(
+                                                    t!(ChangeDeleteUntracked),
+                                                    &pal,
+                                                ))
+                                                .clicked()
+                                            {
+                                                file_action = Some((
+                                                    ChangeAction::DeleteUntracked,
+                                                    e.path.clone(),
+                                                ));
+                                                ui.close();
+                                            }
+                                        } else {
+                                            if has_unstaged
+                                                && ui.button(t!(ChangeStage)).clicked()
+                                            {
+                                                file_action = Some((
+                                                    ChangeAction::Stage,
+                                                    e.path.clone(),
+                                                ));
+                                                ui.close();
+                                            }
+                                            if has_staged
+                                                && ui.button(t!(ChangeUnstage)).clicked()
+                                            {
+                                                file_action = Some((
+                                                    ChangeAction::Unstage,
+                                                    e.path.clone(),
+                                                ));
+                                                ui.close();
+                                            }
+                                            if has_unstaged {
+                                                ui.separator();
+                                                if ui
+                                                    .button(ui::danger_text(
+                                                        t!(ChangeDiscard),
+                                                        &pal,
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    file_action = Some((
+                                                        ChangeAction::Discard,
+                                                        e.path.clone(),
+                                                    ));
+                                                    ui.close();
+                                                }
+                                            }
+                                        }
+                                    });
                                 });
                             }
                             if let Some((p, on)) = toggle {
@@ -3446,6 +3667,9 @@ impl eframe::App for App {
                             }
                             if let Some(p) = select_diff {
                                 self.load_work_diff(p, false);
+                            }
+                            if let Some((action, path)) = file_action {
+                                self.change_list_action(action, &path);
                             }
                         });
                         ui.add_space(4.0);
@@ -3979,6 +4203,50 @@ impl eframe::App for App {
                 self.ide_custom = Some(command);
             }
         }
+        // 逐文件丢弃修改 / 删除未跟踪文件的确认弹窗（不可撤销）
+        if let Some((delete_untracked, path)) = self.confirm_discard_file.take() {
+            let mut confirmed = false;
+            let mut cancelled = false;
+            let modal = ui::dialog_modal(egui::Id::new("dlg_discard_file"), &pal).show(ui.ctx(), |ui| {
+                ui.set_min_width(420.0);
+                let (title, body, button) = if delete_untracked {
+                    (
+                        t!(ConfirmDeleteUntrackedTitle),
+                        tr!(ConfirmDeleteUntrackedBody, path),
+                        t!(ConfirmDeleteFileButton),
+                    )
+                } else {
+                    (
+                        t!(ConfirmDiscardFileTitle),
+                        tr!(ConfirmDiscardFileBody, path),
+                        t!(ConfirmDiscardFileButton),
+                    )
+                };
+                ui::dialog_header(ui, icon::WARNING, pal.diff_del, title, &pal);
+                ui.label(egui::RichText::new(body).color(pal.text));
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(&path).monospace().small().color(pal.muted));
+                ui::dialog_footer(ui, |ui| {
+                    if ui.add(ui::secondary_button(t!(Cancel), &pal)).clicked() {
+                        cancelled = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(ui::danger_button(button, &pal)).clicked() {
+                            confirmed = true;
+                        }
+                    });
+                });
+            });
+            if modal.should_close() && !confirmed {
+                cancelled = true;
+            }
+            if confirmed {
+                self.commit_change_list_action(delete_untracked, &path);
+            } else if !cancelled {
+                self.confirm_discard_file = Some((delete_untracked, path));
+            }
+        }
+
 
         // 还原差异块确认（丢弃工作区内容不可撤销）
         if let Some((count, request)) = self.confirm_discard.take() {
