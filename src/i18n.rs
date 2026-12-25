@@ -47,6 +47,27 @@ pub fn toggle() -> Lang {
     next
 }
 
+/// 设置界面语言（启动时从设置恢复用）
+pub fn set_lang(lang: Lang) {
+    CURRENT.store(lang.code(), Ordering::Relaxed);
+}
+
+/// 语言在设置文件中的代码
+pub fn lang_code(lang: Lang) -> &'static str {
+    match lang {
+        Lang::ZhCn => "zh-CN",
+        Lang::En => "en",
+    }
+}
+
+/// 从设置文件中的代码解析语言；无法识别时回落到中文
+pub fn lang_from_code(code: Option<&str>) -> Lang {
+    match code {
+        Some("en") => Lang::En,
+        _ => Lang::ZhCn,
+    }
+}
+
 macro_rules! catalog {
     ($($key:ident => ($zh:literal, $en:literal $(,)?)),* $(,)?) => {
         /// 界面文案键

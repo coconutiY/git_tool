@@ -794,7 +794,6 @@ impl App {
     }
 
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        theme::apply(&cc.egui_ctx, ThemeMode::Dark);
         install_cjk_fonts(&cc.egui_ctx);
         theme::install_icon_font(&cc.egui_ctx);
         let mut app = Self {
@@ -802,7 +801,15 @@ impl App {
             ..Default::default()
         };
         app.ide = ide::Settings::load(&app.ide_path);
-        // 默认打开当前工作目录；不是 git 仓库就静默失败
+        // 恢复上次保存的界面设置：主题、语言、自动刷新与上次打开的仓库
+        app.theme_mode = if app.ide.dark_theme { ThemeMode::Dark } else { ThemeMode::Light };
+        theme::apply(&cc.egui_ctx, app.theme_mode);
+        crate::i18n::set_lang(crate::i18n::lang_from_code(app.ide.language.as_deref()));
+        app.auto_refresh = app.ide.auto_refresh;
+        if let Some(repo) = app.ide.last_repo.clone() {
+            app.open_dir_input = repo;
+        }
+        // 默认打开当前工作目录（或上次打开的仓库）；不是 git 仓库就静默失败
         let p = app.open_dir_input.clone();
         if let Ok(git) = Git::open(Path::new(&p)) {
             app.git = Some(git);
@@ -810,6 +817,19 @@ impl App {
             app.refresh();
         }
         app
+    }
+
+    /// 把当前界面设置同步到设置结构并写回磁盘；写盘失败只记日志，不打断操作。
+    fn persist_settings(&mut self) {
+        self.ide.dark_theme = self.theme_mode.is_dark();
+        self.ide.language = Some(crate::i18n::lang_code(crate::i18n::lang()).to_owned());
+        self.ide.auto_refresh = self.auto_refresh;
+        if self.git.is_some() {
+            self.ide.last_repo = Some(self.open_dir_input.clone());
+        }
+        if let Err(e) = self.ide.save(&self.ide_path) {
+            self.log_error(e);
+        }
     }
 
     fn start_watcher(&mut self) {
@@ -880,6 +900,7 @@ impl App {
                 self.confirm_reset = None;
                 self.start_watcher();
                 self.refresh();
+                self.persist_settings();
             }
             Err(e) => self.log_error(tr!(OpenRepoFailed, e)),
         }
@@ -3294,6 +3315,7 @@ impl eframe::App for App {
                 ui.checkbox(&mut self.auto_refresh, t!(AutoRefresh));
                 if before != self.auto_refresh {
                     self.start_watcher();
+                    self.persist_settings();
                 }
                 ui.separator();
                 let theme_btn = if self.theme_mode.is_dark() {
@@ -3304,6 +3326,7 @@ impl eframe::App for App {
                 if ui.button(theme_btn).clicked() {
                     self.theme_mode = self.theme_mode.toggle();
                     theme::apply(&self.egui_ctx, self.theme_mode);
+                    self.persist_settings();
                 }
                 if ui
                     .button(tr!(CredentialsButton, icon::CHECK))
@@ -3322,6 +3345,7 @@ impl eframe::App for App {
                     .clicked()
                 {
                     crate::i18n::toggle();
+                    self.persist_settings();
                 }
             });
         });

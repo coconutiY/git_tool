@@ -42,14 +42,52 @@ pub struct Editor {
 }
 
 /// 持久化设置。
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
     /// 自定义命令模板，例如 `code --goto "{path}:{line}"`；为空表示未设置
     #[serde(default)]
     pub custom_command: Option<String>,
     /// 当前可用的编辑器（检测结果 + 自定义命令），不写入磁盘
+    /// 主题：true 为深色（默认），false 为浅色
+    #[serde(default = "default_dark_theme")]
+    pub dark_theme: bool,
+    /// 界面语言：`"zh-CN"`（默认）或 `"en"`
+    #[serde(default)]
+    pub language: Option<String>,
+    /// 是否开启文件监视自动刷新
+    #[serde(default = "default_auto_refresh")]
+    pub auto_refresh: bool,
+    /// 上次打开的仓库路径
+    #[serde(default)]
+    pub last_repo: Option<String>,
     #[serde(skip)]
     pub editors: Vec<Editor>,
+}
+
+fn default_dark_theme() -> bool {
+    true
+}
+
+fn default_auto_refresh() -> bool {
+    true
+}
+
+/// 设置文件里保存的语言代码（与 `i18n::Lang` 对应，不依赖 i18n 模块）。
+pub const LANG_ZH: &str = "zh-CN";
+pub const LANG_EN: &str = "en";
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            custom_command: None,
+            dark_theme: true,
+            language: None,
+            auto_refresh: true,
+            last_repo: None,
+            editors: Vec::new(),
+        }
+    }
+
 }
 
 /// 默认设置文件位置（与凭证库同目录）。
@@ -64,18 +102,13 @@ pub fn default_settings_path() -> PathBuf {
 }
 
 impl Settings {
-    /// 读取设置并检测本机编辑器；文件损坏时按空设置处理，不阻塞启动。
+    /// 读取设置并检测本机编辑器；文件损坏时按默认设置处理，不阻塞启动。
     pub fn load(path: &Path) -> Self {
-        let mut settings = std::fs::read_to_string(path)
+        let settings = std::fs::read_to_string(path)
             .ok()
             .and_then(|raw| serde_json::from_str::<Settings>(&raw).ok())
             .unwrap_or_default();
-        settings.custom_command = settings
-            .custom_command
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        settings.editors = detect(settings.custom_command.as_deref());
-        settings
+        settings.normalized()
     }
 
     /// 保存自定义命令并刷新编辑器列表。
@@ -86,14 +119,34 @@ impl Settings {
         }
         let mut next = self.clone();
         next.custom_command = command;
-        next.editors.clear();
-        let parent = path.parent().unwrap_or(Path::new("."));
-        std::fs::create_dir_all(parent).map_err(|e| tr!(CreateDirFailed, e))?;
-        let raw = serde_json::to_string_pretty(&next).map_err(|e| tr!(WriteFileFailed, e))?;
-        std::fs::write(path, raw).map_err(|e| tr!(WriteFileFailed, e))?;
+        next.save(path)?;
         *self = next;
         self.editors = detect(self.custom_command.as_deref());
         Ok(())
+    }
+
+    /// 把全部设置写回磁盘（`editors` 不落盘）。
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let parent = path.parent().unwrap_or(Path::new("."));
+        std::fs::create_dir_all(parent).map_err(|e| tr!(CreateDirFailed, e))?;
+        let mut to_save = self.clone();
+        to_save.editors.clear();
+        let raw = serde_json::to_string_pretty(&to_save).map_err(|e| tr!(WriteFileFailed, e))?;
+        std::fs::write(path, raw).map_err(|e| tr!(WriteFileFailed, e))?;
+        Ok(())
+    }
+
+    /// 旧版设置文件只保存 `custom_command`；其余字段缺失时由 serde 默认值补齐，这里统一归一化。
+    pub fn normalized(mut self) -> Self {
+        self.custom_command = self.custom_command.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        self.last_repo = self.last_repo.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        self.language = Some(match self.language.as_deref() {
+            Some(LANG_EN) => LANG_EN.to_owned(),
+            _ => LANG_ZH.to_owned(),
+        });
+        self.editors = detect(self.custom_command.as_deref());
+        self
+
     }
 }
 
@@ -429,3 +482,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+    #[test]
+    fn settings_persist_ui_fields_and_accept_legacy_file() {
+        let dir = std::env::temp_dir().join(format!("git_tool_settings_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+
+        // 旧版本只写了 custom_command：读取后其余字段回落到默认值
+        std::fs::write(&path, r#"{"custom_command": "myide --line {line} \"{path}\""}"#).unwrap();
+        let legacy = Settings::load(&path);
+        assert_eq!(legacy.custom_command.as_deref(), Some(r#"myide --line {line} "{path}""#));
+        assert!(legacy.dark_theme, "旧文件缺省应为深色主题");
+        assert!(legacy.auto_refresh, "旧文件缺省应开启自动刷新");
+        assert_eq!(legacy.language.as_deref(), Some(LANG_ZH));
+        assert!(legacy.last_repo.is_none());
+
+        // 保存全部字段后重新读取保持一致
+        let mut s = Settings::load(&path);
+        s.dark_theme = false;
+        s.language = Some(LANG_EN.to_owned());
+        s.auto_refresh = false;
+        s.last_repo = Some(r"C:\repos\demo".to_owned());
+        s.save(&path).unwrap();
+        let loaded = Settings::load(&path);
+        assert!(!loaded.dark_theme);
+        assert_eq!(loaded.language.as_deref(), Some(LANG_EN));
+        assert!(!loaded.auto_refresh);
+        assert_eq!(loaded.last_repo.as_deref(), Some(r"C:\repos\demo"));
+        assert_eq!(loaded.custom_command.as_deref(), Some(r#"myide --line {line} "{path}""#));
+        // 语言代码与 i18n 解析一致
+        assert_eq!(crate::i18n::lang_from_code(loaded.language.as_deref()), crate::i18n::Lang::En);
+        assert_eq!(crate::i18n::lang_code(crate::i18n::Lang::ZhCn), LANG_ZH);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
