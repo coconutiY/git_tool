@@ -1,6 +1,6 @@
 use crate::diff;
 use crate::git::{
-    BlockAction, Comparison, Commit, CommitFile, CommitInfo, ConflictContent, Git, HunkError, HunkRequest,
+    BlameLine, BlockAction, Comparison, Commit, CommitFile, CommitInfo, ConflictContent, Git, HunkError, HunkRequest,
     MergeMode, OpKind, ResetMode, ResolveChoice, StashEntry, StatusEntry, apply_hunks,
 };
 use crate::ide;
@@ -33,6 +33,12 @@ enum View {
         selected: Option<String>,
         content: ConflictContent,
     },
+    /// 只读逐行提交视图（blame）
+    Blame {
+        path: String,
+        lines: Option<Vec<BlameLine>>,
+        error: Option<String>,
+    },
 }
 
 /// 更改列表行的逐文件操作
@@ -43,7 +49,6 @@ enum ChangeAction {
     Discard,
     DeleteUntracked,
 }
-
 
 /// 文件树节点
 #[derive(Clone, Debug)]
@@ -95,6 +100,15 @@ fn build_tree(files: &[String]) -> Vec<TreeNode> {
     out
 }
 
+/// 「管理远程」窗口里的编辑状态
+#[derive(Clone, Debug)]
+struct RemoteEdit {
+    /// 原名称；None 表示新增
+    old_name: Option<String>,
+    name: String,
+    url: String,
+}
+
 /// 后台刷新采集到的仓库快照。`refresh()` 在后台线程里一次性跑完所有 git 子进程，
 /// 主线程只负责把结果写回 `App`，避免大仓库刷新时卡住界面。
 struct RefreshSnapshot {
@@ -113,15 +127,6 @@ struct RefreshSnapshot {
     filter_meta: (Vec<String>, Vec<String>),
     /// stash 列表（stash 管理窗口展示）
     stash_list: Vec<StashEntry>,
-}
-
-/// 「管理远程」窗口里的编辑状态
-#[derive(Clone, Debug)]
-struct RemoteEdit {
-    /// 原名称；None 表示新增
-    old_name: Option<String>,
-    name: String,
-    url: String,
 }
 
 /// 待认证的远程操作
@@ -167,11 +172,22 @@ struct TagDialog {
     error: Option<String>,
 }
 
+/// 文件树节点的右键动作
+#[derive(Clone, Debug)]
+enum FileTreeAction {
+    Blame(String),
+    Discard(String),
+    DeleteUntracked(String),
+}
+
 /// 需要凭证的远程操作
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RemoteOp {
     Push,
+    ForcePush,
     Update,
+    FetchAll,
+    FetchPrune,
 }
 
 impl RemoteOp {
@@ -179,7 +195,10 @@ impl RemoteOp {
     fn label(self) -> &'static str {
         match self {
             RemoteOp::Push => t!(OpPush),
+            RemoteOp::ForcePush => t!(OpForcePush),
             RemoteOp::Update => t!(OpUpdate),
+            RemoteOp::FetchAll => t!(FetchAllPrune),
+            RemoteOp::FetchPrune => t!(FetchAllPrune),
         }
     }
 }
@@ -449,11 +468,18 @@ pub struct App {
     refresh_pending: bool,
     /// `git_op` 之后需要在新状态到达时检查是否退出冲突视图
     exit_conflict_after_refresh: bool,
+    // ── P2：合并 / 变基 / 暂存 / 标签 / amend / blame ──
     merge_dialog: Option<MergeDialog>,
     rebase_dialog: Option<RebaseDialog>,
     tag_dialog: Option<TagDialog>,
     /// 待确认检出的标签名（检出会进入游离 HEAD）
     confirm_checkout_tag: Option<String>,
+    /// 待确认强制推送的分支
+    confirm_force_push: Option<String>,
+    /// 待确认丢弃的文件树文件路径
+    confirm_discard_tree: Option<String>,
+    /// 是否处于 amend 模式（提交区勾选）
+    amend_mode: bool,
     /// stash 管理窗口
     stash_open: bool,
     stash_list: Vec<StashEntry>,
@@ -463,6 +489,8 @@ pub struct App {
     confirm_stash_drop: Option<usize>,
     /// 正在查看差异的 stash 下标（`stash@{n}`）
     stash_diff: Option<usize>,
+    /// blame 后台读取通道
+    blame_rx: Option<Receiver<Result<Vec<BlameLine>, String>>>,
 }
 
 /// 主密码输入场景
@@ -559,12 +587,16 @@ impl Default for App {
             rebase_dialog: None,
             tag_dialog: None,
             confirm_checkout_tag: None,
+            confirm_force_push: None,
+            confirm_discard_tree: None,
+            amend_mode: false,
             stash_open: false,
             stash_list: Vec::new(),
             stash_message: String::new(),
             stash_include_untracked: false,
             confirm_stash_drop: None,
             stash_diff: None,
+            blame_rx: None,
             filter_authors: Vec::new(),
             filter_files: Vec::new(),
         }
@@ -656,6 +688,7 @@ impl App {
     /// 后台任务的操作描述（随当前语言变化）
     fn task_label(&self) -> String {
         match self.task_op {
+            Some(op) if self.task_branch.is_empty() => op.label().to_string(),
             Some(op) => format!("{} {}", op.label(), self.task_branch),
             None => String::new(),
         }
@@ -728,7 +761,13 @@ impl App {
     /// 未解锁先要求解锁（解锁后自动继续）；解锁后仍无凭证才弹认证框
     fn start_remote_op(&mut self, op: RemoteOp, branch: &str, is_current: bool) {
         let Some(git) = &self.git else { return };
-        let url = git.remote_url_for_branch(branch).unwrap_or_default();
+        let url = if branch.is_empty() {
+            git.default_remote()
+                .and_then(|r| git.remotes().ok()?.into_iter().find(|(n, _)| *n == r).map(|(_, u)| u))
+                .unwrap_or_default()
+        } else {
+            git.remote_url_for_branch(branch).unwrap_or_default()
+        };
         let host = crate::git::Git::host_from_url(&url);
         if !self.vault.is_unlocked() {
             // 凭证库锁定（例如刚重启程序）：先解锁，解锁后自动重新走本流程
@@ -774,8 +813,10 @@ impl App {
     fn remote_ok_msg(&self, op: RemoteOp, branch: &str, is_current: bool) -> String {
         match op {
             RemoteOp::Push => tr!(PushedBranch, branch),
+            RemoteOp::ForcePush => tr!(ForcePushed, branch),
             RemoteOp::Update if is_current => tr!(UpdatedBranch, branch),
             RemoteOp::Update => t!(FetchedRemoteUpdate).to_string(),
+            RemoteOp::FetchAll | RemoteOp::FetchPrune => t!(FetchAllDone).to_string(),
         }
     }
 
@@ -798,7 +839,10 @@ impl App {
         std::thread::spawn(move || {
             let r = match op {
                 RemoteOp::Push => git.push_branch_env(&branch2, &env2),
+                RemoteOp::ForcePush => git.push_branch_force_env(&branch2, &env2),
                 RemoteOp::Update => git.update_branch_env(&branch2, is_current, &env2),
+                RemoteOp::FetchAll => git.fetch_all(false),
+                RemoteOp::FetchPrune => git.fetch_all(true),
             };
             let _ = tx.send(r);
         });
@@ -1010,6 +1054,8 @@ impl App {
                 self.checked.clear();
                 self.confirm_reset = None;
                 self.confirm_discard_file = None;
+                self.blame_rx = None;
+                self.amend_mode = false;
                 self.merge_dialog = None;
                 self.rebase_dialog = None;
                 self.tag_dialog = None;
@@ -1172,6 +1218,10 @@ impl App {
         }
 
         // 刷新当前视图里可能过期的内容
+        let blame_refresh = match &self.view {
+            View::Blame { path, .. } => self.git.as_ref().map(|g| g.blame(path, None)),
+            _ => None,
+        };
         match &mut self.view {
             View::WorkDiff { .. } => self.diff.invalidate(),
             View::Compare { base: DiffBase::Branch { hash, .. }, files, selected, .. } => {
@@ -1201,6 +1251,18 @@ impl App {
                     *content = ConflictContent::default();
                 } else if let Some(c) = snapshot.conflict_content {
                     *content = c;
+                }
+            }
+            View::Blame { lines, error, .. } => {
+                // 工作区文件变化后重新读取逐行提交信息（结果在进入 match 前已取好）
+                if let Some(res) = blame_refresh {
+                    match res {
+                        Ok(l) => {
+                            *lines = Some(l);
+                            *error = None;
+                        }
+                        Err(e) => *error = Some(e),
+                    }
                 }
             }
             View::Log => {}
@@ -1249,7 +1311,6 @@ impl App {
         revs.sort();
         revs
     }
-
 
     /// 滚动到底部时继续加载下一页
     fn load_more_log(&mut self) {
@@ -1520,17 +1581,38 @@ impl App {
     }
 
     fn do_commit(&mut self) {
-        if self.commit_msg.trim().is_empty() {
+        let message = self.commit_msg.trim().to_string();
+        let paths: Vec<String> = self.checked.iter().cloned().collect();
+        let Some(git) = &self.git else { return };
+        if self.amend_mode {
+            // amend：勾选了文件时只并入勾选路径；未勾选时把暂存区全部内容并入。
+            // 提交说明留空表示保留原提交说明。
+            let res = if paths.is_empty() {
+                git.commit_amend(None, None)
+            } else {
+                git.commit_amend(Some(&message), Some(&paths))
+            };
+            match res {
+                Ok(()) => {
+                    self.commit_msg.clear();
+                    self.checked.clear();
+                    self.amend_mode = false;
+                    self.log_info(t!(AmendDone));
+                    self.refresh();
+                }
+                Err(e) => self.log_error(tr!(AmendFailed, e)),
+            }
+            return;
+        }
+        if message.is_empty() {
             self.log_error(t!(CommitMsgEmpty));
             return;
         }
-        let paths: Vec<String> = self.checked.iter().cloned().collect();
         if paths.is_empty() {
             self.log_error(t!(NoFilesChecked));
             return;
         }
-        let Some(git) = &self.git else { return };
-        match git.commit(self.commit_msg.trim(), &paths) {
+        match git.commit(&message, &paths) {
             Ok(()) => {
                 self.commit_msg.clear();
                 self.checked.clear();
@@ -1574,6 +1656,8 @@ impl App {
         }
     }
 
+    // ── P2：合并 / 变基 / 标签 / 暂存 / blame ──
+
     /// 打开「合并到当前分支」对话框
     fn open_merge_dialog(&mut self, target: &str, label: Option<&str>) {
         if self.current_branch.is_empty() {
@@ -1612,6 +1696,50 @@ impl App {
     /// 标签列表（名称 + 指向的提交哈希）
     fn tags(&self) -> Vec<(String, String)> {
         self.git.as_ref().and_then(|g| g.tags().ok()).unwrap_or_default()
+    }
+
+    /// 打开 blame 视图：在后台读取逐行提交信息，避免大文件阻塞界面
+    fn open_blame(&mut self, path: String) {
+        let Some(git) = self.git.clone() else { return };
+        self.view = View::Blame {
+            path: path.clone(),
+            lines: None,
+            error: None,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = path.clone();
+        std::thread::spawn(move || {
+            let res = git.blame(&p, None);
+            let _ = tx.send(res);
+            // 主线程在 poll_blame 中轮询
+        });
+        self.blame_rx = Some(rx);
+        self.egui_ctx.request_repaint();
+    }
+
+    /// 轮询 blame 后台结果
+    fn poll_blame(&mut self) {
+        let Some(rx) = &self.blame_rx else { return };
+        match rx.try_recv() {
+            Ok(res) => {
+                self.blame_rx = None;
+                if let View::Blame { lines, error, .. } = &mut self.view {
+                    match res {
+                        Ok(l) => {
+                            *lines = Some(l);
+                            *error = None;
+                        }
+                        Err(e) => *error = Some(e),
+                    }
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.egui_ctx.request_repaint_after(Duration::from_millis(50));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.blame_rx = None;
+            }
+        }
     }
 
     /// 执行合并（失败时保留冲突状态并刷新，让冲突解决界面出现）
@@ -2628,6 +2756,7 @@ fn status_label(index: char, worktree: char) -> String {
     let show = |c: char| if c == '.' { ' ' } else { c };
     format!("{}{}", show(index), show(worktree))
 }
+
 /// 文件状态字母对应的颜色（跟随主题）
 fn status_color(pal: &Palette, c: char) -> egui::Color32 {
     match c {
@@ -2857,6 +2986,10 @@ fn branch_row(ui: &mut egui::Ui, display: &str, b: &str, is_cur: bool, pal: &Pal
             menu_action = Some(5);
             ui.close();
         }
+        if ui.button(t!(ForcePushWithLease)).clicked() {
+            menu_action = Some(12);
+            ui.close();
+        }
         ui.separator();
         if ui.button(t!(Rename)).clicked() {
             menu_action = Some(6);
@@ -2910,6 +3043,7 @@ fn branch_row(ui: &mut egui::Ui, display: &str, b: &str, is_cur: bool, pal: &Pal
             Some(9) => app.open_merge_dialog(b, None),
             Some(10) => app.open_rebase_dialog(b),
             Some(11) => app.open_tag_dialog(b, Some(b)),
+            Some(12) => app.confirm_force_push = Some(b.to_string()),
             _ => {}
         }
     });
@@ -3049,6 +3183,7 @@ fn draw_node(
     collapsed: &HashSet<String>,
     clicked: &mut Option<String>,
     toggled: &mut Option<String>,
+    tree_action: &mut Option<FileTreeAction>,
 ) {
     let depth = node.path.matches('/').count();
     ui.horizontal(|ui| {
@@ -3096,21 +3231,37 @@ fn draw_node(
             {
                 *clicked = Some(node.path.clone());
             }
-            if ui
-                .add(
-                    egui::Label::new(egui::RichText::new(&node.name).color(pal.text))
-                        .sense(egui::Sense::click())
-                        .truncate(),
-                )
-                .clicked()
-            {
+            let name_resp = ui.add(
+                egui::Label::new(egui::RichText::new(&node.name).color(pal.text))
+                    .sense(egui::Sense::click())
+                    .truncate(),
+            );
+            if name_resp.clicked() {
                 *clicked = Some(node.path.clone());
             }
+            name_resp.context_menu(|ui| {
+                ui.label(egui::RichText::new(&node.path).monospace().small());
+                ui.separator();
+                if ui.button(t!(MenuBlame)).clicked() {
+                    *tree_action = Some(FileTreeAction::Blame(node.path.clone()));
+                    ui.close();
+                }
+                ui.separator();
+                // 文件树右键不区分状态：未跟踪文件在确认后走删除，已跟踪文件走丢弃工作区修改
+                if ui.button(ui::danger_text(t!(ChangeDiscard), pal)).clicked() {
+                    *tree_action = Some(FileTreeAction::Discard(node.path.clone()));
+                    ui.close();
+                }
+                if ui.button(ui::danger_text(t!(ChangeDeleteUntracked), pal)).clicked() {
+                    *tree_action = Some(FileTreeAction::DeleteUntracked(node.path.clone()));
+                    ui.close();
+                }
+            });
         }
     });
     if node.is_dir && !collapsed.contains(&node.path) {
         for child in &node.children {
-            draw_node(ui, child, pal, collapsed, clicked, toggled);
+            draw_node(ui, child, pal, collapsed, clicked, toggled, tree_action);
         }
     }
 }
@@ -3680,6 +3831,7 @@ impl eframe::App for App {
         self.poll_fs_events();
         self.poll_refresh();
         self.poll_task();
+        self.poll_blame();
         let pal = self.palette();
 
         // 顶栏
@@ -3905,6 +4057,7 @@ impl eframe::App for App {
                 section_header(ui, "section_files", true, t!(Files), 15.0, &pal, |ui| {
                         let mut clicked_file: Option<String> = None;
                         let mut toggled_dir: Option<String> = None;
+                        let mut tree_action: Option<FileTreeAction> = None;
                         egui::ScrollArea::vertical()
                             .id_salt("file_tree_scroll")
                             .max_height(260.0)
@@ -3918,6 +4071,7 @@ impl eframe::App for App {
                                         &self.collapsed_dirs,
                                         &mut clicked_file,
                                         &mut toggled_dir,
+                                        &mut tree_action,
                                     );
                                 }
                             });
@@ -3928,6 +4082,16 @@ impl eframe::App for App {
                         }
                         if let Some(f) = clicked_file {
                             self.load_work_diff(f, true);
+                        }
+                        match tree_action {
+                            Some(FileTreeAction::Blame(path)) => self.open_blame(path),
+                            Some(FileTreeAction::Discard(path)) => {
+                                self.confirm_discard_tree = Some(path);
+                            }
+                            Some(FileTreeAction::DeleteUntracked(path)) => {
+                                self.confirm_discard_file = Some((true, path));
+                            }
+                            None => {}
                         }
                     });
 
@@ -4158,16 +4322,32 @@ impl eframe::App for App {
                         );
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
+                            let changed = ui
+                                .checkbox(&mut self.amend_mode, t!(AmendToggle))
+                                .on_hover_text(t!(AmendHint))
+                                .changed();
+                            if changed && self.amend_mode {
+                                // 进入 amend 时用上次提交的说明预填，方便直接修改
+                                if let Some(git) = &self.git
+                                    && let Ok(info) = git.commit_info("HEAD")
+                                {
+                                    self.commit_msg = info.message;
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
                             ui.label(
                                 egui::RichText::new(tr!(SelectedFiles, self.checked.len()))
                                     .small()
                                     .color(pal.muted),
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let can = !self.commit_msg.trim().is_empty()
-                                    && !self.checked.is_empty();
+                                let can = (self.amend_mode || !self.commit_msg.trim().is_empty())
+                                    && (self.amend_mode || !self.checked.is_empty());
+                                let label = if self.amend_mode { t!(AmendToggle) } else { t!(CommitSelected) };
                                 if ui
-                                    .add_enabled(can, ui::primary_button(t!(CommitSelected), &pal))
+                                    .add_enabled(can, ui::primary_button(label, &pal))
                                     .clicked()
                                 {
                                     self.do_commit();
@@ -4500,6 +4680,113 @@ impl eframe::App for App {
                     self.refresh();
                 }
             }
+            View::Blame { path, lines, error } => {
+                let mut back = false;
+                ui.horizontal(|ui| {
+                    back = ui::back_button(ui, t!(BackToLog), &pal).clicked();
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(tr!(BlameTitle, path.as_str()))
+                            .strong()
+                            .color(pal.text),
+                    );
+                    if let Some(git) = &self.git
+                        && let Some(result) = ide_button(
+                            ui,
+                            &pal,
+                            &self.ide,
+                            &git.root,
+                            path.as_str(),
+                            self.diff.target_line().unwrap_or(0),
+                            &mut open_custom_ide,
+                        )
+                    {
+                        ide_result = Some(result);
+                    }
+                });
+                ui.separator();
+                if let Some(err) = error {
+                    ui.label(egui::RichText::new(tr!(BlameFailed, err)).color(pal.diff_del));
+                } else if let Some(lines) = lines {
+                    if lines.is_empty() {
+                        ui.weak(t!(BlameEmpty));
+                    } else {
+                        // 固定列宽：短哈希 / 作者 / 时间 / 行号 / 内容；只读，不可编辑
+                        ui.horizontal(|ui| {
+                            let h = |ui: &mut egui::Ui, w: f32, text: &str| {
+                                ui.add_sized(
+                                    [w, 20.0],
+                                    egui::Label::new(
+                                        egui::RichText::new(text).small().strong().color(pal.muted),
+                                    ),
+                                );
+                            };
+                            h(ui, 76.0, t!(BlameCommit));
+                            h(ui, 110.0, t!(BlameAuthor));
+                            h(ui, 120.0, t!(BlameTime));
+                            h(ui, 44.0, t!(BlameLineNo));
+                            ui.label(
+                                egui::RichText::new(t!(BlameContent)).small().strong().color(pal.muted),
+                            );
+                        });
+                        ui.separator();
+                        egui::ScrollArea::both()
+                            .id_salt("blame_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                for l in lines {
+                                    ui.horizontal(|ui| {
+                                        ui.add_sized(
+                                            [76.0, 20.0],
+                                            egui::Label::new(
+                                                egui::RichText::new(&l.short).monospace().small().color(pal.muted),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.add_sized(
+                                            [110.0, 20.0],
+                                            egui::Label::new(
+                                                egui::RichText::new(&l.author).small().color(pal.text),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.add_sized(
+                                            [120.0, 20.0],
+                                            egui::Label::new(
+                                                egui::RichText::new(&l.time).small().color(pal.muted),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.add_sized(
+                                            [44.0, 20.0],
+                                            egui::Label::new(
+                                                egui::RichText::new(l.line.to_string())
+                                                    .monospace()
+                                                    .small()
+                                                    .color(pal.muted),
+                                            ),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&l.text).monospace().small().color(pal.text),
+                                            )
+                                            .wrap_mode(egui::TextWrapMode::Extend),
+                                        );
+                                    });
+                                }
+                            });
+                    }
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.weak(t!(BlameLoading));
+                    });
+                }
+                if back {
+                    self.view = View::Log;
+                }
+            }
             View::Log => {
                 if log_toolbar(ui, self, &pal) {
                     self.refresh();
@@ -4581,7 +4868,7 @@ impl eframe::App for App {
             self.apply_hunk_request(action, request);
         }
         if refresh_diff { self.refresh(); }
-        if !matches!(self.view, View::WorkDiff { .. } | View::Compare { .. }) {
+        if !matches!(self.view, View::WorkDiff { .. } | View::Compare { .. } | View::Blame { .. }) {
             self.diff.invalidate();
         }
 
@@ -4674,6 +4961,7 @@ impl eframe::App for App {
                 self.ide_custom = Some(command);
             }
         }
+
         // 逐文件丢弃修改 / 删除未跟踪文件的确认弹窗（不可撤销）
         if let Some((delete_untracked, path)) = self.confirm_discard_file.take() {
             let mut confirmed = false;
@@ -4718,6 +5006,36 @@ impl eframe::App for App {
             }
         }
 
+        // 文件树右键丢弃修改的确认弹窗（与更改列表共用危险样式）
+        if let Some(path) = self.confirm_discard_tree.take() {
+            let mut confirmed = false;
+            let mut cancelled = false;
+            let modal = ui::dialog_modal(egui::Id::new("dlg_discard_tree"), &pal).show(ui.ctx(), |ui| {
+                ui.set_min_width(420.0);
+                ui::dialog_header(ui, icon::WARNING, pal.diff_del, t!(ConfirmDiscardFileTitle), &pal);
+                ui.label(egui::RichText::new(tr!(ConfirmDiscardFileBody, path)).color(pal.text));
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(&path).monospace().small().color(pal.muted));
+                ui::dialog_footer(ui, |ui| {
+                    if ui.add(ui::secondary_button(t!(Cancel), &pal)).clicked() {
+                        cancelled = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(ui::danger_button(t!(ConfirmDiscardFileButton), &pal)).clicked() {
+                            confirmed = true;
+                        }
+                    });
+                });
+            });
+            if modal.should_close() && !confirmed {
+                cancelled = true;
+            }
+            if confirmed {
+                self.commit_change_list_action(false, &path);
+            } else if !cancelled {
+                self.confirm_discard_tree = Some(path);
+            }
+        }
 
         // 还原差异块确认（丢弃工作区内容不可撤销）
         if let Some((count, request)) = self.confirm_discard.take() {
@@ -5241,6 +5559,38 @@ impl eframe::App for App {
             }
         }
 
+        // 强制推送确认（红色警示）
+        if let Some(branch) = self.confirm_force_push.take() {
+            let mut confirmed = false;
+            let mut cancelled = false;
+            let modal = ui::dialog_modal(egui::Id::new("dlg_force_push"), &pal).show(ui.ctx(), |ui| {
+                ui.set_min_width(420.0);
+                ui::dialog_header(ui, icon::WARNING, pal.diff_del, t!(ForcePushConfirmTitle), &pal);
+                ui.label(egui::RichText::new(tr!(ForcePushConfirmBody, branch)).color(pal.text));
+                ui.add_space(8.0);
+                ui::danger_banner(ui, t!(ForcePushWarning), &pal);
+                ui::dialog_footer(ui, |ui| {
+                    if ui.add(ui::secondary_button(t!(Cancel), &pal)).clicked() {
+                        cancelled = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(ui::danger_button(t!(ConfirmForcePushButton), &pal)).clicked() {
+                            confirmed = true;
+                        }
+                    });
+                });
+            });
+            if modal.should_close() && !confirmed {
+                cancelled = true;
+            }
+            if confirmed {
+                let is_current = branch == self.current_branch;
+                self.start_remote_op(RemoteOp::ForcePush, &branch, is_current);
+            } else if !cancelled {
+                self.confirm_force_push = Some(branch);
+            }
+        }
+
         // 删除 stash 确认
         if let Some(index) = self.confirm_stash_drop.take() {
             let mut confirmed = false;
@@ -5397,15 +5747,28 @@ impl eframe::App for App {
                 .resizable(true)
                 .collapsible(false)
                 .show(ui.ctx(), |ui| {
-                    ui.horizontal(|ui| {
-                        if ui.button(tr!(AddNew, icon::PLUS)).clicked() {
-                            self.remote_edit = Some(RemoteEdit {
-                                old_name: None,
-                                name: String::new(),
-                                url: String::new(),
-                            });
+                    if ui
+                        .button(tr!(AddNew, icon::PLUS))
+                        .clicked()
+                    {
+                        self.remote_edit = Some(RemoteEdit {
+                            old_name: None,
+                            name: String::new(),
+                            url: String::new(),
+                        });
+                    }
+                    ui.label(tr!(RemoteCount, self.remotes.len()));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button(t!(FetchAllPrune))
+                            .on_hover_text(t!(FetchAllPruneTip))
+                            .clicked()
+                        {
+                            self.start_remote_op(RemoteOp::FetchPrune, "", false);
                         }
-                        ui.label(tr!(RemoteCount, self.remotes.len()));
+                        if ui.button(t!(OpUpdate)).clicked() {
+                            self.start_remote_op(RemoteOp::FetchAll, "", false);
+                        }
                     });
                     ui.separator();
 

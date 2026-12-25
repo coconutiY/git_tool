@@ -66,6 +66,7 @@ pub struct ConflictContent {
     pub ours: Option<String>,
     pub theirs: Option<String>,
 }
+
 /// 一个 stash 记录（`git stash list` 的一行）
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StashEntry {
@@ -77,6 +78,18 @@ pub struct StashEntry {
     pub message: String,
     /// 相对时间（`%cr`）
     pub time: String,
+}
+
+/// `git blame` 的一行
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlameLine {
+    pub hash: String,
+    pub short: String,
+    pub author: String,
+    pub time: String,
+    /// 工作区文件中的行号（从 1 开始）
+    pub line: usize,
+    pub text: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -300,6 +313,39 @@ impl Git {
         }
     }
 
+    /// 强制推送分支：使用 `--force-with-lease`，仅当远程分支仍指向本地已知的提交时才覆盖，
+    /// 避免把别人新推送的提交静默冲掉。`creds` 与 `push_branch_env` 相同。
+    pub fn push_branch_force_env(
+        &self,
+        branch: &str,
+        creds: &[(String, String)],
+    ) -> Result<String, String> {
+        let env = self.askpass_env(creds);
+        if let Some(remote) = self.upstream_remote(branch) {
+            self.cmd_env(
+                &[
+                    "push",
+                    "--force-with-lease",
+                    &remote,
+                    &format!("refs/heads/{branch}:refs/heads/{branch}"),
+                ],
+                &env,
+            )
+        } else {
+            let remote = self.default_remote().ok_or_else(|| crate::t!(NoRemoteConfigured).to_string())?;
+            self.cmd_env(&["push", "-u", "--force-with-lease", &remote, branch], &env)
+        }
+    }
+
+    /// 获取所有远程的更新；`prune` 为 true 时同时清理远程已删除的分支
+    pub fn fetch_all(&self, prune: bool) -> Result<String, String> {
+        if prune {
+            self.cmd(&["fetch", "--all", "--prune"])
+        } else {
+            self.cmd(&["fetch", "--all"])
+        }
+    }
+
     pub fn update_branch_env(
         &self,
         branch: &str,
@@ -408,6 +454,7 @@ impl Git {
         let args: Vec<String> = refs.to_vec();
         self.log_with_args(&args, skip, limit)
     }
+
     /// 全部可达提交的作者与改动路径（用于筛选下拉的完整候选集，不受分页 500 条限制）。
     ///
     /// 不取提交说明、时间与引用，只拿筛选需要的两个字段，输出比完整日志小。
@@ -720,6 +767,34 @@ impl Git {
             return Err(crate::t!(NoFilesChecked).to_string());
         }
         self.commit_with_temp_index(paths, &["commit", "-q", "-m", message])
+    }
+
+    /// 修改上次提交。
+    ///
+    /// `paths` 为 None 时把当前暂存区的全部内容并入上次提交（标准 amend）；
+    /// 为 Some 时只并入勾选路径（未暂存的勾选路径先 `add -A`），未勾选的暂存内容留在暂存区。
+    /// `message` 为 None 时保留原提交说明。
+    pub fn commit_amend(&self, message: Option<&str>, paths: Option<&[String]>) -> Result<(), String> {
+        if !self.has_head() {
+            return Err(crate::t!(AmendNoHead).to_string());
+        }
+        let mut args: Vec<&str> = vec!["commit", "--amend", "-q"];
+        match message {
+            Some(m) => {
+                args.push("-m");
+                args.push(m);
+            }
+            None => args.push("--no-edit"),
+        }
+        match paths {
+            None => self.cmd(&args).map(|_| ()),
+            Some(p) => {
+                if p.is_empty() {
+                    return Err(crate::t!(NoFilesChecked).to_string());
+                }
+                self.commit_with_temp_index(p, &args)
+            }
+        }
     }
 
     /// 在临时索引上按勾选路径提交：已暂存的勾选路径保留暂存区内容，未暂存的勾选路径才补 `add -A`，
@@ -1182,6 +1257,64 @@ impl Git {
     /// 检出标签（进入 detached HEAD，界面层负责先确认）
     pub fn checkout_tag(&self, name: &str) -> Result<(), String> {
         self.cmd(&["checkout", "--detach", &format!("refs/tags/{name}")]).map(|_| ())
+    }
+
+    // ── Blame ──
+
+    /// 逐行提交信息。`rev` 为 None 时按工作区文件 blame，否则按指定提交/分支。
+    pub fn blame(&self, path: &str, rev: Option<&str>) -> Result<Vec<BlameLine>, String> {
+        let mut args: Vec<&str> = vec!["blame", "--line-porcelain"];
+        if let Some(r) = rev {
+            args.push(r);
+        }
+        args.push("--");
+        args.push(path);
+        let raw = self.cmd(&args)?;
+        let mut out: Vec<BlameLine> = Vec::new();
+        let mut hash = String::new();
+        let mut author = String::new();
+        let mut time = String::new();
+        let mut final_line = 0usize;
+        for line in raw.split('\n') {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if let Some(text) = line.strip_prefix('\t') {
+                // 行内容：一条记录结束
+                if !hash.is_empty() {
+                    out.push(BlameLine {
+                        short: hash.chars().take(8).collect(),
+                        hash: std::mem::take(&mut hash),
+                        author: std::mem::take(&mut author),
+                        time: std::mem::take(&mut time),
+                        line: final_line,
+                        text: text.to_string(),
+                    });
+                }
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("author ") {
+                author = rest.to_string();
+            } else if let Some(rest) = line.strip_prefix("author-time ") {
+                use chrono::TimeZone as _;
+                let ts: i64 = rest.trim().parse().unwrap_or(0);
+                time = chrono::Local
+                    .timestamp_opt(ts, 0)
+                    .single()
+                    .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
+                    .unwrap_or_default();
+            } else if !line.starts_with(' ') {
+                // 头行：<sha> <orig-line> <final-line> <num-lines>
+                let mut it = line.split_whitespace();
+                if let (Some(sha), Some(_orig), Some(fin)) = (it.next(), it.next(), it.next()) {
+                    if sha.len() >= 40 && sha.chars().all(|c| c.is_ascii_hexdigit()) {
+                        hash = sha.to_string();
+                        final_line = fin.parse().unwrap_or(0);
+                        author.clear();
+                        time.clear();
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// 旧的默认合并（保留给测试/兼容）
@@ -2457,5 +2590,81 @@ mod tests {
         // 检出标签进入游离 HEAD（branches() 返回 "HEAD"）
         git.checkout_tag("v1.1").unwrap();
         assert_eq!(git.branches().unwrap().1, "HEAD");
+    }
+
+    #[test]
+    fn blame_reports_lines_and_commits() {
+        let dir = scratch_repo("blame");
+        let git = Git::open(&dir).unwrap();
+        std::fs::write(dir.join("keep.txt"), "hello\nsecond\n").unwrap();
+        git.commit("second", &["keep.txt".into()]).unwrap();
+        let lines = git.blame("keep.txt", None).unwrap();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0].text, "hello");
+        assert_eq!(lines[1].text, "second");
+        assert_eq!(lines[0].line, 1);
+        assert_eq!(lines[1].line, 2);
+        assert!(lines[0].author == "tester", "{lines:?}");
+        assert_eq!(lines[0].short.len(), 8);
+        // 第二行来自最新提交，第一行来自根提交
+        assert_ne!(lines[0].hash, lines[1].hash);
+    }
+
+    #[test]
+    fn amend_folds_staged_changes_and_edits_message() {
+        let dir = scratch_repo("amend");
+        let git = Git::open(&dir).unwrap();
+        let before = git.log(10).unwrap().len();
+        std::fs::write(dir.join("keep.txt"), "amended\n").unwrap();
+        git.stage(&["keep.txt".into()]).unwrap();
+        // 不传路径：暂存区全部并入上次提交，说明保留
+        git.commit_amend(None, None).unwrap();
+        let log = git.log(10).unwrap();
+        assert_eq!(log.len(), before);
+        assert_eq!(log[0].subject, "first commit");
+        assert_eq!(std::fs::read_to_string(dir.join("keep.txt")).unwrap(), "amended\n");
+        assert!(git.status().unwrap().is_empty());
+
+        // 传路径与说明：只并入勾选路径，说明改写
+        std::fs::write(dir.join("keep.txt"), "again\n").unwrap();
+        std::fs::write(dir.join("other.txt"), "o\n").unwrap();
+        git.stage(&["other.txt".into()]).unwrap();
+        git.commit_amend(Some("renamed message"), Some(&["keep.txt".into()])).unwrap();
+        let log = git.log(10).unwrap();
+        assert_eq!(log[0].subject, "renamed message");
+        // other.txt 的暂存内容留在暂存区
+        let st = git.status().unwrap();
+        assert!(st.iter().any(|e| e.path == "other.txt" && e.index == 'A'), "{st:?}");
+    }
+
+    #[test]
+    fn force_push_with_lease_and_fetch_prune() {
+        let src = scratch_repo("forcepush");
+        let bare = std::env::temp_dir().join(format!("git_tool_test_bare_fp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&bare);
+        std::fs::create_dir_all(&bare).unwrap();
+        let run = |cwd: &Path, args: &[&str]| {
+            let st = Command::new("git").arg("-C").arg(cwd).args(args).status().unwrap();
+            assert!(st.success(), "git {:?} failed", args);
+        };
+        run(&bare, &["init", "-q", "--bare"]);
+        run(&src, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        let git = Git::open(&src).unwrap();
+        git.push_branch("master").unwrap();
+
+        // 改写本地历史后普通推送被拒绝，force-with-lease 成功
+        std::fs::write(src.join("keep.txt"), "rewritten\n").unwrap();
+        git.stage(&["keep.txt".into()]).unwrap();
+        git.commit_amend(None, None).unwrap();
+        assert!(git.push_branch("master").is_err());
+        git.push_branch_force_env("master", &[]).unwrap();
+
+        // 清理远程已删除分支：推送 topic 后在裸仓库删除它，fetch --prune 后远程跟踪分支消失
+        git.create_branch_at("topic", "master").unwrap();
+        git.push_branch("topic").unwrap();
+        assert!(git.remote_branches().unwrap().iter().any(|b| b == "origin/topic"));
+        run(&bare, &["branch", "-D", "topic"]);
+        git.fetch_all(true).unwrap();
+        assert!(!git.remote_branches().unwrap().iter().any(|b| b == "origin/topic"));
     }
 }

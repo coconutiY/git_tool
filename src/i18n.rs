@@ -180,6 +180,7 @@ catalog! {
 
     // ── 远程操作与认证 ──
     OpPush => ("推送", "Push"),
+    OpForcePush => ("强制推送", "Force push"),
     OpUpdate => ("更新", "Update"),
     RemoteOpFailed => ("{}失败: {}", "{} failed: {}"),
     RemoteOpInterrupted => ("{}被意外中断", "{} was interrupted unexpectedly"),
@@ -456,6 +457,7 @@ catalog! {
     MenuTagHere => ("在此创建标签…", "Create tag here…"),
     MenuDeleteTag => ("删除标签", "Delete tag"),
     MenuCheckoutTag => ("检出标签（游离 HEAD）", "Check out tag (detached HEAD)"),
+    MenuBlame => ("查看逐行提交 (Blame)", "Blame this file"),
     MergeDialogTitle => ("合并到当前分支", "Merge into current branch"),
     MergeTargetLabel => ("合并来源", "Merge from"),
     MergeModeLabel => ("合并方式", "Merge mode"),
@@ -509,6 +511,44 @@ catalog! {
     StashApplyFailed => ("应用 stash 失败: {}", "Failed to apply stash: {}"),
     StashPopFailed => ("弹出 stash 失败: {}", "Failed to pop stash: {}"),
     StashPushFailed => ("暂存更改失败: {}", "Failed to stash changes: {}"),
+
+    // Amend
+    AmendToggle => ("修改上次提交 (Amend)", "Amend last commit"),
+    AmendHint => (
+        "已暂存的内容会并入上次提交，可同时修改提交说明。",
+        "Staged changes are folded into the last commit; the message can be edited too.",
+    ),
+    AmendDone => ("已修改上次提交", "Amended last commit"),
+    AmendFailed => ("修改上次提交失败: {}", "Failed to amend: {}"),
+    AmendNoHead => ("仓库还没有提交，无法修改上次提交", "No commit to amend yet"),
+
+    // Force push / fetch all
+    ForcePushWithLease => ("强制推送（--force-with-lease）", "Force push (--force-with-lease)"),
+    ForcePushConfirmTitle => ("确认强制推送", "Confirm force push"),
+    ForcePushConfirmBody => (
+        "将强制推送分支 {}，远程分支的历史会被覆盖。",
+        "Branch {} will be force-pushed; the remote history will be overwritten.",
+    ),
+    ForcePushWarning => (
+        "仅当远程分支仍指向你已知的提交时才会覆盖（--force-with-lease），无法撤销。",
+        "The remote is only overwritten if it still points to the commit you last fetched (--force-with-lease). This cannot be undone.",
+    ),
+    ConfirmForcePushButton => ("确认强制推送", "Force push"),
+    ForcePushed => ("已强制推送 {}", "Force-pushed {}"),
+    FetchAllPrune => ("全部获取并清理", "Fetch all & prune"),
+    FetchAllPruneTip => ("获取所有远程更新并清理远程已删除的分支", "Fetch all remotes and prune deleted remote branches"),
+    FetchAllDone => ("已获取全部远程更新并清理远程分支", "Fetched all remotes and pruned stale branches"),
+
+    // Blame
+    BlameTitle => ("逐行提交: {}", "Blame: {}"),
+    BlameCommit => ("提交", "Commit"),
+    BlameAuthor => ("作者", "Author"),
+    BlameTime => ("时间", "Time"),
+    BlameLineNo => ("行", "Line"),
+    BlameContent => ("内容", "Content"),
+    BlameLoading => ("正在读取 blame…", "Loading blame…"),
+    BlameEmpty => ("文件为空。", "The file is empty."),
+    BlameFailed => ("读取 blame 失败: {}", "Failed to read blame: {}"),
 
     // ── 详情 / 对比视图 ──
     BackToLog => ("返回日志", "Back to log"),
@@ -640,7 +680,6 @@ catalog! {
         "log 失败 (仓库可能还没有提交): {}",
         "Failed to load log (the repository may have no commits yet): {}",
     ),
-    LogFailed => ("log 失败: {}", "Failed to load log: {}"),
     LoadMoreLogFailed => ("加载更多日志失败: {}", "Failed to load more commits: {}"),
     DiffFailed => ("diff 失败: {}", "Failed to read diff: {}"),
     CommitDetailFailed => ("读取提交详情失败: {}", "Failed to read commit details: {}"),
