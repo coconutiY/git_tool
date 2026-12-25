@@ -845,11 +845,12 @@ impl App {
         let watcher = notify::recommended_watcher(
             move |res: Result<notify::Event, notify::Error>| {
                 if let Ok(event) = res {
-                    // 忽略 .git 内部变化：自己执行的 git 命令会改 index，不忽略会造成刷新死循环
-                    let relevant = event
-                        .paths
-                        .iter()
-                        .any(|p| !p.components().any(|c| c.as_os_str() == ".git"));
+                    // 忽略 .git 内部变化：自己执行的 git 命令会改 index，不忽略会造成刷新死循环；
+                    // 同时跳过常见构建/依赖目录（被 .gitignore 忽略、与仓库状态无关），
+                    // 否则 cargo build 等在后台写 target/ 会持续触发刷新。
+                    let relevant = event.paths.iter().any(|p| {
+                        !p.components().any(|c| is_ignored_dir_component(c.as_os_str()))
+                    });
                     if relevant {
                         let _ = tx.send(());
                         ctx.request_repaint();
@@ -2270,6 +2271,26 @@ fn year_month_label(year: i32, month: u32) -> String {
     } else {
         format!("{name} {year}")
     }
+}
+
+/// 文件监视里忽略的目录名：版本库元数据与常见构建/依赖输出目录。
+fn is_ignored_dir_component(name: &std::ffi::OsStr) -> bool {
+    matches!(
+        name.to_str(),
+        Some(
+            ".git"
+                | "target"
+                | "node_modules"
+                | "dist"
+                | "build"
+                | "out"
+                | ".idea"
+                | ".vscode"
+                | "__pycache__"
+                | ".venv"
+                | "venv"
+        )
+    )
 }
 
 /// 状态列的显示文本：未跟踪显示 `N`（`??` 看起来像乱码），`.` 用空格占位。
@@ -4969,5 +4990,16 @@ mod tests {
         app.log_info("again");
         assert_eq!(app.unread_count(), 1);
         assert_eq!(app.latest_unread().unwrap().text, "again");
+    }
+
+    #[test]
+    fn watcher_ignores_git_and_build_directories() {
+        use std::ffi::OsStr;
+        for ignored in [".git", "target", "node_modules", "dist", "build", "out", "__pycache__"] {
+            assert!(is_ignored_dir_component(OsStr::new(ignored)), "{ignored}");
+        }
+        for kept in ["src", "docs", "mybuild"] {
+            assert!(!is_ignored_dir_component(OsStr::new(kept)), "{kept}");
+        }
     }
 }
